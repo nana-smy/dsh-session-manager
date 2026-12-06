@@ -1,0 +1,1402 @@
+/**
+ * dsh-session-manager — host half.
+ *
+ * The DSH sidebar only offers "archive", which hides a conversation but keeps
+ * it on disk; and the session log has no message-level editing. This plugin
+ * adds both, behind one same-origin HTTP surface:
+ *
+ *   GET  /__dsh-session-manager/list            session rows for the panel
+ *   GET  /__dsh-session-manager/trash           recycle-bin entries
+ *   GET  /__dsh-session-manager/messages?id=…   one session's turns
+ *   POST /__dsh-session-manager/delete          { ids: [] }  → move to trash
+ *   POST /__dsh-session-manager/archive         { ids: [] }
+ *   POST /__dsh-session-manager/unarchive       { ids: [] }
+ *   POST /__dsh-session-manager/pin             { ids: [] } / unpin
+ *   POST /__dsh-session-manager/restore         { trashIds: [] }
+ *   POST /__dsh-session-manager/purge           { trashIds: [] }
+ *   POST /__dsh-session-manager/messages/delete { sessionId, turns: [] }
+ *   POST /__dsh-session-manager/messages/export { sessionId, turns: [] }
+ *
+ * Session deletion is recoverable: the whole session directory is moved into
+ * `<DSH_HOME>/storages/session-manager/trash/<id>/`, with a meta.json that
+ * keeps everything needed to put it back (original directory, projection-cache
+ * shard, owning workspace). Entries expire after 30 days.
+ *
+ * Message deletion rewrites the append-only log of one closed session: the
+ * selected turns are dropped, remaining events are renumbered to stay
+ * contiguous, the original artifact is copied to `<…>/backups/` first, and the
+ * new artifact is verified by re-parsing it before it replaces the old one.
+ * A session that is still live is disposed (flushed) before any rewrite, so a
+ * write-behind buffer can never resurrect the deleted events.
+ */
+import { randomUUID } from 'node:crypto'
+import { promises as fsp } from 'node:fs'
+import { homedir } from 'node:os'
+import path from 'node:path'
+import * as zlib from 'node:zlib'
+
+export const name = 'dsh-session-manager'
+/** Only the two services this surface cannot work without are hard deps. */
+export const inject = ['webServer', 'sessionPersistence']
+
+const ROUTE_PREFIX = '/__dsh-session-manager'
+const MAX_BODY_BYTES = 1024 * 1024
+const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
+/** Skip the recycle bin and wipe the artifacts outright. */
+const HARD_DELETE = process.env.DSH_SESSION_MANAGER_HARD_DELETE === '1'
+
+const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd]
+const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:@~-]{0,199}$/
+const SAFE_SEGMENT = /^[A-Za-z0-9._-]$/
+
+/* ------------------------------------------------------------------------- *
+ * Small helpers.
+ * ------------------------------------------------------------------------- */
+
+const warn = (...args) => {
+  try {
+    console.warn('[session-manager]', ...args)
+  } catch {
+    /* console may be gone during shutdown */
+  }
+}
+
+const textOf = (error) => (error instanceof Error ? error.message : String(error))
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** Resolve an optional service without hard-failing when a profile lacks it. */
+function service(ctx, key) {
+  try {
+    const found = ctx.get?.(key)
+    if (found) return found
+  } catch {
+    /* optional access */
+  }
+  try {
+    return ctx[key]
+  } catch {
+    return undefined
+  }
+}
+
+function dshHome() {
+  const fromEnv = process.env.DSH_HOME
+  return typeof fromEnv === 'string' && fromEnv.length > 0 ? fromEnv : path.join(homedir(), '.dsh')
+}
+
+const sessionsRoot = () => path.join(dshHome(), 'sessions')
+const trashRoot = () => path.join(dshHome(), 'storages', 'session-manager', 'trash')
+const backupRoot = () => path.join(dshHome(), 'storages', 'session-manager', 'backups')
+const projCacheDir = () => path.join(dshHome(), 'storages', 'session_projcache', 'sessions')
+
+/* ------------------------------------------------------------------------- *
+ * Path escapes, mirrored from @deepseek-ai/dsh-session-persistence-jsonl.
+ * `projectKey()` builds the cwd group directory, `encodeSegment()` the session
+ * directory. Keeping the mirror means we can find an artifact even when the
+ * persistence service cannot answer.
+ * ------------------------------------------------------------------------- */
+
+function encodeSegment(raw) {
+  if (raw.length === 0) throw new Error('cannot encode an empty path segment')
+  if (raw === '.') return '~002E'
+  if (raw === '..') return '~002E~002E'
+  let out = ''
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    const ch = String.fromCharCode(code)
+    if (ch !== '~' && SAFE_SEGMENT.test(ch)) out += ch
+    else out += '~' + code.toString(16).toUpperCase().padStart(4, '0')
+  }
+  return out
+}
+
+function projectKey(cwd) {
+  if (cwd.length === 0) throw new Error('cannot encode an empty project path')
+  let readable = ''
+  let separatorRun = false
+  for (let i = 0; i < cwd.length; i += 1) {
+    const code = cwd.charCodeAt(i)
+    const ch = String.fromCharCode(code)
+    if (ch === '/' || ch === '\\' || ch === ':') {
+      if (!separatorRun) readable += '-'
+      separatorRun = true
+    } else if (ch !== '~' && SAFE_SEGMENT.test(ch)) {
+      readable += ch
+      separatorRun = false
+    } else {
+      readable += '~' + code.toString(16).toUpperCase().padStart(4, '0')
+      separatorRun = false
+    }
+  }
+  return `--${(readable.replace(/^-+/, '') || 'root').slice(0, 251)}--`
+}
+
+/* ------------------------------------------------------------------------- *
+ * Session artifacts.
+ * ------------------------------------------------------------------------- */
+
+const isDirectory = async (candidate) => {
+  try {
+    return (await fsp.stat(candidate)).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/** Every directory that may hold this session, without trusting one layout. */
+async function locateSessionDirs(ctx, sessionId) {
+  const root = sessionsRoot()
+  const found = new Set()
+  const persistence = ctx === undefined ? undefined : service(ctx, 'sessionPersistence')
+  if (persistence && typeof persistence.stat === 'function') {
+    try {
+      const snapshot = await persistence.stat(sessionId)
+      const cwd = snapshot?.header?.cwd ?? snapshot?.meta?.cwd
+      if (typeof cwd === 'string' && cwd.length > 0) {
+        const exact = path.join(root, projectKey(cwd), encodeSegment(sessionId))
+        if (await isDirectory(exact)) found.add(exact)
+      }
+    } catch {
+      /* the scan below is the fallback */
+    }
+  }
+  let groups = []
+  try {
+    groups = await fsp.readdir(root, { withFileTypes: true })
+  } catch (error) {
+    if (error?.code !== 'ENOENT') warn('readdir sessions failed', textOf(error))
+    return [...found]
+  }
+  const escaped = encodeSegment(sessionId)
+  for (const group of groups) {
+    if (!group.isDirectory()) continue
+    for (const candidate of new Set([escaped, sessionId])) {
+      const dir = path.join(root, group.name, candidate)
+      if (await isDirectory(dir)) found.add(dir)
+    }
+  }
+  return [...found]
+}
+
+/** One pass over the sessions root: session id → its directory. */
+async function indexSessionDirs() {
+  const map = new Map()
+  let groups = []
+  try {
+    groups = await fsp.readdir(sessionsRoot(), { withFileTypes: true })
+  } catch {
+    return map
+  }
+  for (const group of groups) {
+    if (!group.isDirectory()) continue
+    let entries = []
+    try {
+      entries = await fsp.readdir(path.join(sessionsRoot(), group.name), { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      const full = path.join(sessionsRoot(), group.name, entry.name)
+      if (!map.has(entry.name)) map.set(entry.name, full)
+      if (SAFE_ID.test(entry.name)) map.set(entry.name, full)
+    }
+  }
+  return map
+}
+
+const isLogName = (fileName) => /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/.test(fileName)
+
+function logGeneration(fileName) {
+  const match = /^session(?:\.v(\d+))?\.jsonl(?:\.zstd)?$/.exec(fileName)
+  const version = match?.[1]
+  return version === undefined ? 0 : Number(version)
+}
+
+/** The newest log artifact inside one session directory. */
+async function findLogIn(dir) {
+  let entries = []
+  try {
+    entries = await fsp.readdir(dir)
+  } catch {
+    return undefined
+  }
+  const candidates = entries
+    .filter(isLogName)
+    .map((fileName) => ({ fileName, generation: logGeneration(fileName) }))
+    .sort((left, right) => right.generation - left.generation)
+  return candidates.length > 0 ? path.join(dir, candidates[0].fileName) : undefined
+}
+
+async function findSessionLog(sessionId) {
+  for (const dir of await locateSessionDirs(undefined, sessionId)) {
+    const log = await findLogIn(dir)
+    if (log !== undefined) return { dir, log }
+  }
+  return undefined
+}
+
+/** Split a concatenated zstd stream into frames (DSH appends one frame per batch). */
+function splitZstdFrames(buffer) {
+  const frames = []
+  let start = -1
+  for (let i = 0; i + 4 <= buffer.length; i += 1) {
+    if (
+      buffer[i] === ZSTD_MAGIC[0] &&
+      buffer[i + 1] === ZSTD_MAGIC[1] &&
+      buffer[i + 2] === ZSTD_MAGIC[2] &&
+      buffer[i + 3] === ZSTD_MAGIC[3]
+    ) {
+      if (start >= 0) frames.push(buffer.subarray(start, i))
+      start = i
+      i += 3
+    }
+  }
+  if (start >= 0) frames.push(buffer.subarray(start))
+  return frames
+}
+
+/** Decode one log artifact; multi-frame zstd is the normal case, not an edge. */
+function decompressFrame(buffer) {
+  if (typeof zlib.zstdDecompressSync !== 'function') {
+    throw new Error('当前 Node 运行时不支持 zstd，无法读写会话日志')
+  }
+  return zlib.zstdDecompressSync(buffer).toString('utf8')
+}
+
+function decodeLogBuffer(buffer, compressed) {
+  if (!compressed) return buffer.toString('utf8')
+  // `zstdDecompressSync` stops after the first frame and DSH appends one frame
+  // per flush, so a whole-buffer decompress silently drops every event after
+  // the first batch. Split first, always.
+  const frames = splitZstdFrames(buffer)
+  if (frames.length > 1) return frames.map(decompressFrame).join('')
+  return decompressFrame(buffer)
+}
+
+/** Read + parse one session log. The header line is kept verbatim. */
+async function readSessionLog(sessionId) {
+  const found = await findSessionLog(sessionId)
+  if (found === undefined) throw new Error('找不到这个会话的日志文件')
+  const buffer = await fsp.readFile(found.log)
+  const compressed = found.log.endsWith('.zstd')
+  const plaintext = decodeLogBuffer(buffer, compressed)
+  const lines = plaintext.split('\n').filter((line) => line.trim().length > 0)
+  if (lines.length === 0) throw new Error('会话日志是空的')
+  const header = JSON.parse(lines[0])
+  const events = []
+  for (let i = 1; i < lines.length; i += 1) {
+    try {
+      events.push(JSON.parse(lines[i]))
+    } catch {
+      /* a torn tail fragment is the documented crash shape: drop it */
+    }
+  }
+  return { ...found, compressed, headerLine: lines[0], header, events }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Projection cache (title / turn outline / last activity).
+ * ------------------------------------------------------------------------- */
+
+function rowValue(row) {
+  if (row === null || typeof row !== 'object') return row
+  if ('val' in row) return row.val
+  if ('value' in row) return row.value
+  return row
+}
+
+async function readProjection(sessionId) {
+  for (const fileName of new Set([`${sessionId}.json`, `${encodeSegment(sessionId)}.json`])) {
+    try {
+      const parsed = JSON.parse(await fsp.readFile(path.join(projCacheDir(), fileName), 'utf8'))
+      if (parsed === null || typeof parsed !== 'object') continue
+      const rows = parsed.rows ?? parsed.record?.rows ?? {}
+      const title = rowValue(rows.title)
+      return {
+        raw: parsed,
+        title: typeof title === 'string' && title.trim() ? title.trim() : undefined,
+        lastPromptAt: rowValue(rows.sessionListMetadata)?.lastPromptAt,
+        stats: rowValue(rows.sessionStats),
+        turnOutline: rowValue(rows.turnOutline),
+      }
+    } catch {
+      /* try the next name */
+    }
+  }
+  return undefined
+}
+
+async function removeProjection(sessionId) {
+  for (const fileName of new Set([`${sessionId}.json`, `${encodeSegment(sessionId)}.json`])) {
+    try {
+      await fsp.rm(path.join(projCacheDir(), fileName), { force: true })
+    } catch {
+      /* a stale cache row refolds from the log */
+    }
+  }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Session listing.
+ * ------------------------------------------------------------------------- */
+
+function headerFacts(row) {
+  if (row === null || typeof row !== 'object') return undefined
+  const nested = row.header ?? row.meta
+  const source = nested && typeof nested === 'object' ? nested : row
+  if (typeof source.id !== 'string') return undefined
+  return {
+    id: source.id,
+    cwd: typeof source.cwd === 'string' ? source.cwd : undefined,
+    createdAt: typeof source.createdAt === 'number' ? source.createdAt : undefined,
+    eventCount: typeof row.eventCount === 'number' ? row.eventCount : undefined,
+    sizeBytes: typeof row.sizeBytes === 'number' ? row.sizeBytes : undefined,
+  }
+}
+
+async function listSessions(ctx) {
+  const persistence = service(ctx, 'sessionPersistence')
+  const registry = service(ctx, 'workspaceRegistry')
+  const store = service(ctx, 'sessions')
+
+  let listed = []
+  try {
+    listed = (await persistence?.list?.()) ?? []
+  } catch (error) {
+    warn('sessionPersistence.list failed', textOf(error))
+  }
+
+  const archived = new Set()
+  try {
+    for (const id of registry?.archivedSessionIds ?? []) archived.add(id)
+  } catch {
+    /* older core: no archive set */
+  }
+  const pinned = new Set()
+  try {
+    for (const id of registry?.pinnedSessionIds ?? []) pinned.add(id)
+  } catch {
+    /* older core: no pin set */
+  }
+
+  const workspaceOf = new Map()
+  try {
+    for (const workspace of registry?.list?.() ?? []) {
+      for (const id of workspace.sessionIds ?? []) {
+        if (!workspaceOf.has(id)) {
+          workspaceOf.set(id, { id: workspace.id, title: workspace.title, path: workspace.path })
+        }
+      }
+    }
+  } catch {
+    /* the panel still works with ungrouped sessions */
+  }
+
+  const dirs = await indexSessionDirs()
+  const state = { archived, pinned, workspaceOf, store }
+
+  const rows = []
+  const seen = new Set()
+  for (const row of listed) {
+    const fact = headerFacts(row)
+    if (fact === undefined || seen.has(fact.id)) continue
+    seen.add(fact.id)
+    rows.push(await buildRow(fact, dirs.get(fact.id), state))
+  }
+  for (const [id, dir] of dirs) {
+    if (seen.has(id)) continue
+    seen.add(id)
+    rows.push(await buildRow({ id }, dir, state))
+  }
+
+  rows.sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0) || left.title.localeCompare(right.title))
+  return { rows, trashCount: (await listTrash()).length }
+}
+
+async function buildRow(fact, dir, state) {
+  const projection = await readProjection(fact.id)
+  let sizeBytes = fact.sizeBytes
+  let updatedAt
+  let logPath
+  if (dir !== undefined) {
+    logPath = await findLogIn(dir)
+    if (logPath !== undefined) {
+      try {
+        const info = await fsp.stat(logPath)
+        sizeBytes = sizeBytes ?? info.size
+        updatedAt = info.mtimeMs
+      } catch {
+        /* size stays unknown */
+      }
+    }
+  }
+  if (updatedAt === undefined && typeof projection?.lastPromptAt === 'number') {
+    updatedAt = projection.lastPromptAt
+  }
+  const workspace = state.workspaceOf.get(fact.id)
+  let live = false
+  try {
+    live = Boolean(state.store?.get?.(fact.id))
+  } catch {
+    live = false
+  }
+  return {
+    id: fact.id,
+    title: projection?.title || (fact.cwd ? path.basename(fact.cwd) : '') || fact.id,
+    cwd: fact.cwd,
+    createdAt: fact.createdAt,
+    updatedAt,
+    sizeBytes,
+    eventCount: fact.eventCount,
+    workspaceId: workspace?.id,
+    workspaceTitle: workspace?.title,
+    archived: state.archived.has(fact.id),
+    pinned: state.pinned.has(fact.id),
+    live,
+    logPath,
+  }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Live-session disposal, workspace accounting.
+ * ------------------------------------------------------------------------- */
+
+async function disposeLive(ctx, sessionId) {
+  const store = service(ctx, 'sessions')
+  let live
+  try {
+    live = store?.get?.(sessionId)
+  } catch {
+    live = undefined
+  }
+  if (!live) return false
+  const liveMap = store.store instanceof Map ? store.store : undefined
+  try {
+    if (typeof live.log?.dispose === 'function') live.log.dispose()
+    else if (typeof live.log?.close === 'function') live.log.close()
+    if (liveMap !== undefined) liveMap.delete(sessionId)
+    if (typeof store.dispose === 'function') store.dispose(sessionId)
+    else if (typeof live.detach === 'function') live.detach()
+  } catch (error) {
+    warn('dispose failed', sessionId, textOf(error))
+    return false
+  }
+  // The retirement flush drains the write-behind buffer; wait for it to land.
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await sleep(100)
+    try {
+      if (!store.get?.(sessionId)) break
+    } catch {
+      break
+    }
+  }
+  return true
+}
+
+async function detachAccounting(ctx, sessionId) {
+  const registry = service(ctx, 'workspaceRegistry')
+  const steps = []
+  if (registry && typeof registry.list === 'function') {
+    for (const workspace of registry.list()) {
+      const ids = workspace?.sessionIds
+      if (!Array.isArray(ids) || !ids.includes(sessionId)) continue
+      try {
+        await workspace.detachSession(sessionId)
+        steps.push('detached')
+      } catch (error) {
+        steps.push('detach-failed: ' + textOf(error))
+      }
+    }
+  }
+  for (const [method, label] of [
+    ['unarchiveSession', 'unarchived'],
+    ['unpinSession', 'unpinned'],
+  ]) {
+    if (typeof registry?.[method] !== 'function') continue
+    try {
+      await registry[method](sessionId)
+      steps.push(label)
+    } catch {
+      /* not in that set */
+    }
+  }
+  return steps
+}
+
+function announceRemoval(ctx, sessionId) {
+  try {
+    ctx.emit?.('api-session/removed', sessionId)
+  } catch (error) {
+    warn('announceRemoval failed', textOf(error))
+  }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Recycle bin.
+ * ------------------------------------------------------------------------- */
+
+async function listTrash() {
+  const root = trashRoot()
+  let entries = []
+  try {
+    entries = await fsp.readdir(root, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const items = []
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    try {
+      const meta = JSON.parse(await fsp.readFile(path.join(root, entry.name, 'meta.json'), 'utf8'))
+      if (meta?.id === undefined) continue
+      items.push({
+        trashId: entry.name,
+        id: meta.id,
+        title: meta.title ?? meta.id,
+        cwd: meta.cwd,
+        deletedAt: meta.deletedAt,
+        expiresAt: (meta.deletedAt ?? 0) + TRASH_RETENTION_MS,
+        sizeBytes: meta.sizeBytes,
+        dirs: meta.dirs ?? [],
+        hasPayload: (meta.dirs ?? []).length > 0,
+      })
+    } catch {
+      /* a half-written entry is skipped, never fatal */
+    }
+  }
+  items.sort((left, right) => (right.deletedAt ?? 0) - (left.deletedAt ?? 0))
+  return items
+}
+
+async function dirSize(dir) {
+  let total = 0
+  try {
+    const entries = await fsp.readdir(dir, { recursive: true })
+    for (const entry of entries) {
+      try {
+        total += (await fsp.stat(path.join(dir, entry))).size
+      } catch {
+        /* subdirectory or vanished file */
+      }
+    }
+  } catch {
+    /* unknown size */
+  }
+  return total
+}
+
+async function movePath(source, target) {
+  await fsp.mkdir(path.dirname(target), { recursive: true })
+  try {
+    await fsp.rename(source, target)
+  } catch (error) {
+    if (error?.code !== 'EXDEV') throw error
+    await fsp.cp(source, target, { recursive: true })
+    await fsp.rm(source, { recursive: true, force: true })
+  }
+}
+
+async function deleteSession(ctx, sessionId) {
+  if (!SAFE_ID.test(sessionId)) throw new Error('非法的会话 ID')
+  const projection = await readProjection(sessionId)
+  const disposed = await disposeLive(ctx, sessionId)
+  const dirs = await locateSessionDirs(ctx, sessionId)
+  const located = dirs.length > 0 ? await findLogIn(dirs[0]) : undefined
+
+  if (dirs.length === 0 && !HARD_DELETE) {
+    // No artifacts: just drop the accounting rows so the row leaves every list.
+    await removeProjection(sessionId)
+    const steps = await detachAccounting(ctx, sessionId)
+    announceRemoval(ctx, sessionId)
+    return { id: sessionId, trashed: false, disposed, steps }
+  }
+
+  if (HARD_DELETE) {
+    for (const dir of dirs) await fsp.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+    await removeProjection(sessionId)
+    await detachAccounting(ctx, sessionId)
+    announceRemoval(ctx, sessionId)
+    return { id: sessionId, trashed: false, hard: true, disposed }
+  }
+
+  const trashId = `${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`
+  const target = path.join(trashRoot(), trashId)
+  const header = await headerOf(ctx, sessionId)
+  const workspace = await workspaceOfSession(ctx, sessionId)
+  const meta = {
+    id: sessionId,
+    title: projection?.title,
+    cwd: header?.cwd,
+    createdAt: header?.createdAt,
+    deletedAt: Date.now(),
+    sizeBytes: dirs.length > 0 ? await dirSize(dirs[0]) : undefined,
+    projection: projection?.raw,
+    logPath: located,
+    workspaceId: workspace?.id,
+    dirs: [],
+  }
+  await fsp.mkdir(target, { recursive: true })
+  for (const [index, dir] of dirs.entries()) {
+    const payload = path.join(target, `payload-${index}`)
+    try {
+      await movePath(dir, payload)
+      meta.dirs.push({ payload: `payload-${index}`, original: dir })
+    } catch (error) {
+      throw new Error(`会话数据仍被占用，请切到别的对话后重试：${textOf(error)}`)
+    }
+  }
+  await fsp.writeFile(path.join(target, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8')
+  await removeProjection(sessionId)
+  await detachAccounting(ctx, sessionId)
+  announceRemoval(ctx, sessionId)
+  return { id: sessionId, trashed: true, trashId, disposed, dirs: meta.dirs.length }
+}
+
+async function headerOf(ctx, sessionId) {
+  const persistence = service(ctx, 'sessionPersistence')
+  try {
+    const snapshot = await persistence?.stat?.(sessionId)
+    return snapshot?.header ?? snapshot?.meta
+  } catch {
+    return undefined
+  }
+}
+
+async function workspaceOfSession(ctx, sessionId) {
+  const registry = service(ctx, 'workspaceRegistry')
+  try {
+    for (const workspace of registry?.list?.() ?? []) {
+      if ((workspace.sessionIds ?? []).includes(sessionId)) {
+        return { id: workspace.id, title: workspace.title, path: workspace.path }
+      }
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
+async function restoreTrash(ctx, trashId) {
+  if (!/^[A-Za-z0-9-]{1,80}$/.test(trashId)) throw new Error('非法的回收站条目')
+  const dir = path.join(trashRoot(), trashId)
+  const meta = JSON.parse(await fsp.readFile(path.join(dir, 'meta.json'), 'utf8'))
+  if (!SAFE_ID.test(meta.id)) throw new Error('回收站条目损坏')
+  for (const entry of meta.dirs ?? []) {
+    const payload = path.join(dir, entry.payload)
+    if (!(await isDirectory(payload))) continue
+    await movePath(payload, entry.original)
+  }
+  if (meta.projection !== undefined) {
+    try {
+      await fsp.mkdir(projCacheDir(), { recursive: true })
+      await fsp.writeFile(path.join(projCacheDir(), `${meta.id}.json`), JSON.stringify(meta.projection), 'utf8')
+    } catch (error) {
+      warn('projection restore failed', textOf(error))
+    }
+  }
+  const registry = service(ctx, 'workspaceRegistry')
+  let workspace
+  try {
+    if (typeof registry?.get === 'function' && meta.workspaceId) workspace = registry.get(meta.workspaceId)
+    if (workspace === undefined && typeof registry?.resolveByPath === 'function') {
+      workspace = await registry.resolveByPath(meta.cwd)
+    }
+    if (workspace === undefined && typeof registry?.list === 'function') {
+      workspace = (registry.list() ?? []).find((candidate) => candidate?.path === meta.cwd)
+    }
+    if (workspace !== undefined) await workspace.attachSession?.(meta.id)
+  } catch {
+    /* the workspace may be gone; keep the session available from its URL */
+  }
+  await fsp.rm(dir, { recursive: true, force: true })
+  try {
+    ctx.emit?.('api-session/added', meta.id)
+  } catch {
+    /* the panel refresh covers it */
+  }
+  return { trashId, id: meta.id, restored: true }
+}
+
+async function purgeTrash(trashId) {
+  if (!/^[A-Za-z0-9-]{1,80}$/.test(trashId)) throw new Error('非法的回收站条目')
+  await fsp.rm(path.join(trashRoot(), trashId), { recursive: true, force: true })
+  return { trashId, purged: true }
+}
+
+async function purgeExpired() {
+  for (const item of await listTrash()) {
+    if ((item.deletedAt ?? 0) + TRASH_RETENTION_MS > Date.now()) continue
+    try {
+      await purgeTrash(item.trashId)
+    } catch (error) {
+      warn('trash expiry failed', textOf(error))
+    }
+  }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Messages: turns, export, deletion.
+ * ------------------------------------------------------------------------- */
+
+function textFromContent(content) {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === 'string') return part
+        if (part === null || typeof part !== 'object') return ''
+        // Reasoning is model scratch work, never part of the answer. Export,
+        // copy and the drawer must show the final prose only.
+        if (part.type === 'reasoning' || part.type === 'thinking' || part.type === 'analysis') return ''
+        if (typeof part.text === 'string') return part.text
+        if (part.type === 'image' || part.type === 'image_url') return '[图片]'
+        if (Array.isArray(part.content)) return textFromContent(part.content)
+        return ''
+      })
+      .filter((part) => part.length > 0)
+      .join('\n')
+  }
+  if (content !== null && typeof content === 'object') {
+    if (typeof content.text === 'string') return content.text
+    if (Array.isArray(content.content)) return textFromContent(content.content)
+    if (Array.isArray(content.blocks)) return textFromContent(content.blocks)
+  }
+  return ''
+}
+
+function eventText(event) {
+  const data = event?.data ?? {}
+  return textFromContent(data.content ?? data.message?.content ?? data.text ?? '')
+}
+
+function turnIndexOf(event) {
+  const data = event?.data
+  if (typeof data?.turn === 'number' && Number.isInteger(data.turn)) return data.turn
+  if (typeof event?.turn === 'number' && Number.isInteger(event.turn)) return event.turn
+  return undefined
+}
+
+/** Assign every event to a turn; events before the first turn stay at -1. */
+function foldTurns(events) {
+  const turns = new Map()
+  let current = -1
+  for (const event of events) {
+    const explicit = turnIndexOf(event)
+    if (explicit !== undefined) current = explicit
+    else if (event?.type === 'turn/start') current += 1
+    const index = explicit ?? current
+    if (index < 0) continue
+    let turn = turns.get(index)
+    if (turn === undefined) {
+      turn = { index, events: [], user: [], assistant: [], toolCalls: 0, startedAt: undefined, endedAt: undefined, userMessageIds: [], userRpcIds: [], assistantMessageIds: [] }
+      turns.set(index, turn)
+    }
+    turn.events.push(event)
+    const time = typeof event?.time === 'number' ? event.time : undefined
+    if (time !== undefined) {
+      turn.startedAt = turn.startedAt ?? time
+      turn.endedAt = time
+    }
+    if (event?.type === 'user/message') {
+      turn.user.push(eventText(event))
+      const messageId = event?.data?.id
+      const rpcId = event?.data?.source?.rpcId
+      if (typeof messageId === 'string' && !turn.userMessageIds.includes(messageId)) turn.userMessageIds.push(messageId)
+      if (typeof rpcId === 'string' && !turn.userRpcIds.includes(rpcId)) turn.userRpcIds.push(rpcId)
+    } else if (event?.type === 'assistant/message') {
+      turn.assistant.push(eventText(event))
+      const messageId = event?.data?.message?.id
+      if (typeof messageId === 'string' && !turn.assistantMessageIds.includes(messageId)) turn.assistantMessageIds.push(messageId)
+    }
+    else if (event?.type === 'assistant/chunk') {
+      const chunk = eventText(event)
+      if (chunk) turn.chunks = (turn.chunks ?? '') + chunk
+    } else if (event?.type === 'tool/call') turn.toolCalls += 1
+  }
+  return turns
+}
+
+const clamp = (text, max) => (text.length > max ? `${text.slice(0, max)}…` : text)
+
+function stripMeta(text) {
+  return String(text ?? '')
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
+    .trim()
+}
+
+async function messageDigest(ctx, sessionId) {
+  const log = await readSessionLog(sessionId)
+  const projection = await readProjection(sessionId)
+  const turns = foldTurns(log.events)
+  const list = [...turns.values()]
+    .sort((left, right) => left.index - right.index)
+    .map((turn) => {
+      const user = stripMeta(turn.user.join('\n'))
+      const assistant = stripMeta(turn.assistant.join('\n') || (turn.chunks ?? ''))
+      return {
+        index: turn.index,
+        startSeq: turn.events[0]?.seq,
+        startedAt: turn.startedAt,
+        endedAt: turn.endedAt,
+        events: turn.events.length,
+        toolCalls: turn.toolCalls,
+        user: clamp(user, 3000),
+        assistant: clamp(assistant, 3000),
+        userFull: user.length,
+        assistantFull: assistant.length,
+        userMessageId: turn.userMessageIds[0],
+        userMessageIds: turn.userMessageIds,
+        userRpcId: turn.userRpcIds[0],
+        userRpcIds: turn.userRpcIds,
+        assistantMessageId: turn.assistantMessageIds[0],
+        assistantMessageIds: turn.assistantMessageIds,
+      }
+    })
+  return {
+    sessionId,
+    title: projection?.title ?? log.header?.title ?? '',
+    cwd: log.header?.cwd,
+    logPath: log.log,
+    totalEvents: log.events.length,
+    turns: list,
+  }
+}
+
+function turnMarkdown(sessionId, title, turns, note) {
+  const lines = [`# ${title || sessionId}`, '', `> 会话 \`${sessionId}\`${note ? ` · ${note}` : ''}`, '']
+  let ordinal = 0
+  for (const turn of turns) {
+    ordinal += 1
+    lines.push(`## 第 ${ordinal} 轮`, '')
+    const user = stripMeta(turn.user)
+    const assistant = stripMeta(turn.assistant)
+    if (user) lines.push('**用户**', '', user, '')
+    if (assistant) lines.push('**助手**', '', assistant, '')
+    if (!turn.user && !turn.assistant) lines.push('_（这一轮没有可导出的文本）_', '')
+  }
+  return lines.join('\n')
+}
+
+async function exportMessages(ctx, sessionId, selected) {
+  const log = await readSessionLog(sessionId)
+  const projection = await readProjection(sessionId)
+  const turns = foldTurns(log.events)
+  const wanted = selected === undefined ? [...turns.keys()].sort((a, b) => a - b) : selected
+  const rows = wanted
+    .filter((index) => turns.has(index))
+    .map((index) => {
+      const turn = turns.get(index)
+      return {
+        index,
+        user: turn.user.join('\n').trim(),
+        assistant: (turn.assistant.join('\n').trim() || (turn.chunks ?? '').trim()),
+      }
+    })
+  return {
+    markdown: turnMarkdown(sessionId, projection?.title ?? '', rows),
+    filename: `${(projection?.title || sessionId).replace(/[\\/:*?"<>|]+/g, '-').slice(0, 40)}.md`,
+    turns: rows.length,
+  }
+}
+
+/**
+ * Delete whole turns from one session log.
+ *
+ * Events are renumbered because sequence numbers are a contiguous space the
+ * persistence layer validates on every read; dropping entries without renumbering
+ * would make the artifact unreadable. The original file is copied to the backup
+ * directory first and the rewrite is verified before the original is replaced.
+ */
+async function deleteMessages(ctx, sessionId, selected, selectedParts) {
+  const log = await readSessionLog(sessionId)
+  const turns = foldTurns(log.events)
+  const targets = selected.filter((index) => turns.has(index)).sort((a, b) => a - b)
+  const parts = Array.isArray(selectedParts) ? selectedParts : []
+  if (targets.length === 0 && parts.length === 0) throw new Error('没有选中可删除的消息')
+  if (targets.length >= turns.size && parts.length === 0) throw new Error('至少保留一轮对话；要清空请直接删除整个会话')
+  for (const part of parts) {
+    if (!turns.has(part.turn)) throw new Error(`没有第 ${part.turn + 1} 轮对话`)
+  }
+
+  await disposeLive(ctx, sessionId)
+  // Re-open after disposal: the flush may have appended the final drain.
+  const liveLog = await readSessionLog(sessionId)
+  const liveTurns = foldTurns(liveLog.events)
+  const rolesByTurn = new Map()
+  for (const part of parts) {
+    if (part.role !== 'user' && part.role !== 'assistant') throw new Error('无效的消息角色')
+    const set = rolesByTurn.get(part.turn) ?? new Set()
+    set.add(part.role)
+    rolesByTurn.set(part.turn, set)
+  }
+  // Selecting every side a turn actually has means the whole turn goes; selecting
+  // only one side keeps the other bubble and the turn boundaries intact.
+  const wholeTurns = new Set()
+  for (const [index, roleSet] of rolesByTurn) {
+    const turn = liveTurns.get(index)
+    if (turn === undefined) continue
+    const hasUser = turn.user.length > 0
+    const hasAssistant = turn.assistant.length > 0 || (turn.chunks ?? '') !== ''
+    if ((!hasUser || roleSet.has('user')) && (!hasAssistant || roleSet.has('assistant'))) wholeTurns.add(index)
+  }
+  const isAssistantSide = (event) => {
+    const type = event?.type
+    return typeof type === 'string'
+      && (type.startsWith('assistant/') || type.startsWith('step/') || type.startsWith('tool/'))
+  }
+  let kept = []
+  let keptMessages = 0
+  for (const event of liveLog.events) {
+    const explicit = turnIndexOf(event)
+    let index = explicit
+    if (index === undefined) {
+      index = -1
+      for (const [turnIndex, turn] of liveTurns) {
+        if (turn.events.includes(event)) index = turnIndex
+      }
+    }
+    if (index >= 0 && (selected.includes(index) || wholeTurns.has(index))) continue
+    const roles = index >= 0 ? rolesByTurn.get(index) : undefined
+    if (roles !== undefined) {
+      if (event?.type === 'user/message' && roles.has('user')) continue
+      if (roles.has('assistant') && isAssistantSide(event)) continue
+    }
+    kept.push(event)
+    if (event?.type === 'user/message' || event?.type === 'assistant/message' || event?.type === 'assistant/chunk') keptMessages += 1
+  }
+  if (keptMessages === 0) throw new Error('至少保留一条消息；要清空请直接删除整个会话')
+  // A fork inherits the parent's pending-input queue, whose splice events can
+  // reference a deleted message or lose the insert that balanced a remaining
+  // removal. The child starts as a fresh branch, so drop the whole queue rather
+  // than reconstruct splice pairs; committed turns are unaffected.
+  kept = kept.filter((event) => event?.type !== 'agent/inbox/spliced')
+  // The title event lives inside the turn that produced it. When that turn is
+  // deleted the log would lose its only title, and DSH falls back to
+  //「未命名」after the projection cache is dropped. Carry the title text over
+  // (with its message references cleared/retargeted) so an in-place delete
+  // keeps the same title, exactly like deleting a message on Doubao.
+  const titleEvent = [...liveLog.events].reverse().find((event) => event?.type === 'session/title' && event?.data && typeof event.data.title === 'string' && event.data.title.trim() !== '')
+  kept = kept.filter((event) => event?.type !== 'session/title' && event?.type !== 'session/title-llm-request')
+  if (titleEvent !== undefined) kept.push({ ...titleEvent })
+  // A forked (seeded) session must keep its inherited end-seed markers even
+  // when the deleted range happens to be the last turn. Those markers live
+  // after the turn payload, so a naive turn filter drops them.
+  const seedMarkers = liveLog.events.filter((event) => event?.type === 'session/end-seed')
+  if (seedMarkers.length > 0 && !kept.some((event) => event?.type === 'session/end-seed')) {
+    let lastTurn = -1
+    for (let index = 0; index < kept.length; index += 1) {
+      const type = kept[index]?.type
+      if (typeof type === 'string' && (type.startsWith('turn/') || type.startsWith('step/') || type.endsWith('/message'))) {
+        lastTurn = index
+      }
+    }
+    let insertAt = kept.length
+    for (let index = lastTurn + 1; index < kept.length; index += 1) {
+      if (kept[index]?.type === 'session/title') {
+        insertAt = index
+        break
+      }
+    }
+    kept.splice(insertAt, 0, ...seedMarkers.map((event) => ({ ...event })))
+  }
+
+  const backupDir = backupRoot()
+  await fsp.mkdir(backupDir, { recursive: true })
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+  const backupName = `${sessionId}.${stamp}${liveLog.compressed ? '.jsonl.zstd' : '.jsonl'}`
+  await fsp.copyFile(liveLog.log, path.join(backupDir, backupName))
+
+  const oldTurns = [...new Set(kept.filter((event) => event?.type === 'turn/start').map((event) => event?.data?.turn))]
+    .filter((value) => Number.isSafeInteger(value))
+    .sort((a, b) => a - b)
+  const turnBase = oldTurns.length > 0 && oldTurns[0] > 0 ? 1 : 0
+  const turnMap = new Map(oldTurns.map((value, index) => [value, turnBase + index]))
+  const rewriteTurn = (value) => {
+    if (Array.isArray(value)) return value.map(rewriteTurn)
+    if (value === null || typeof value !== 'object') return value
+    const next = {}
+    for (const [key, child] of Object.entries(value)) {
+      if ((key === 'turn' || key === 'turnNumber') && Number.isSafeInteger(child) && turnMap.has(child)) {
+        next[key] = turnMap.get(child)
+      } else {
+        next[key] = rewriteTurn(child)
+      }
+    }
+    return next
+  }
+  const seqToIndex = new Map(kept.map((event, index) => [event?.seq, index]))
+  const isHumanUser = (event) => {
+    if (event?.type !== 'user/message') return false
+    const content = event?.data?.content
+    const text = Array.isArray(content) ? content.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('') : ''
+    return !text.trimStart().startsWith('<system-reminder')
+  }
+  const humanIndexes = kept.map((event, index) => (isHumanUser(event) ? index : -1)).filter((index) => index >= 0)
+  const renumbered = kept.map((event, index) => {
+    const copy = { ...rewriteTurn(event), seq: index }
+    if (copy.type === 'session/title' && copy.data !== undefined) {
+      if (copy.data.source?.kind === 'user') {
+        // A user-chosen title must not cite any message.
+        copy.data = { ...copy.data, messageSeqs: [] }
+      } else {
+        // The carried title may point at a deleted message; retarget it at the
+        // first surviving human message (or keep zero refs when none remain).
+        const refs = Array.isArray(copy.data.messageSeqs) ? copy.data.messageSeqs : []
+        const mapped = refs.map((seq) => seqToIndex.get(seq)).filter((value) => humanIndexes.includes(value))
+        copy.data = { ...copy.data, messageSeqs: mapped.length > 0 ? mapped : humanIndexes.slice(0, 1) }
+      }
+    }
+    return copy
+  })
+  const plaintext = [liveLog.headerLine, ...renumbered.map((event) => JSON.stringify(event))].join('\n') + '\n'
+  let payload = Buffer.from(plaintext, 'utf8')
+  if (liveLog.compressed) {
+    if (typeof zlib.zstdCompressSync !== 'function') {
+      throw new Error('当前 Node 运行时不支持 zstd，无法重写会话日志')
+    }
+    const level = zlib.constants?.ZSTD_c_compressionLevel
+    const pack = (value) =>
+      typeof level === 'number'
+        ? zlib.zstdCompressSync(Buffer.from(value, 'utf8'), { params: { [level]: 3 } })
+        : zlib.zstdCompressSync(Buffer.from(value, 'utf8'))
+    // DSH stores the header as its own zstd frame, followed by event frames.
+    const headerFrame = pack(liveLog.headerLine + '\n')
+    const bodyFrame = pack(renumbered.map((event) => JSON.stringify(event)).join('\n') + '\n')
+    payload = Buffer.concat([headerFrame, bodyFrame])
+  }
+
+  const tempPath = `${liveLog.log}.tmp-${randomUUID().slice(0, 8)}`
+  await fsp.writeFile(tempPath, payload)
+  // Verify the artifact before it can replace the original.
+  const check = decodeLogBuffer(await fsp.readFile(tempPath), liveLog.compressed)
+  const checkLines = check.split('\n').filter((line) => line.trim().length > 0)
+  JSON.parse(checkLines[0])
+  if (checkLines.length !== renumbered.length + 1) {
+    await fsp.rm(tempPath, { force: true })
+    throw new Error('重写校验失败，已保留原日志')
+  }
+  await fsp.rename(tempPath, liveLog.log)
+  await removeProjection(sessionId)
+  return {
+    sessionId,
+    removedTurns: [...new Set([...targets, ...wholeTurns])],
+    removedMessages: parts.length,
+    remainingTurns: liveTurns.size - new Set([...targets, ...wholeTurns]).size,
+    remainingEvents: renumbered.length,
+    backup: path.join(backupDir, backupName),
+  }
+}
+
+/**
+ * Put a message-deletion backup back in place (the "撤销" on the drawer toast).
+ *
+ * Only files this plugin wrote are accepted: the basename must start with the
+ * session id and live inside the backup directory. The copy is verified before
+ * it replaces the live log.
+ */
+async function restoreMessages(ctx, sessionId, backup) {
+  const name = path.basename(String(backup || ''))
+  if (!new RegExp(`^${SAFE_ID.source.slice(1, -1)}\\.\\d{14}\\.jsonl(\\.zstd)?$`).test(name)) {
+    throw new Error('无效的消息备份文件名')
+  }
+  if (!name.startsWith(`${sessionId}.`)) throw new Error('备份不属于这个会话')
+  const file = path.join(backupRoot(), name)
+  await fsp.access(file)
+
+  const source = file.endsWith('.zstd')
+  await disposeLive(ctx, sessionId)
+  const live = await readSessionLog(sessionId).catch(() => undefined)
+  const target = live?.log
+  if (!target) throw new Error('找不到会话日志，无法恢复')
+  const targetCompressed = target.endsWith('.zstd')
+
+  let buffer = await fsp.readFile(file)
+  if (source !== targetCompressed) {
+    const text = decodeLogBuffer(buffer, source)
+    buffer = targetCompressed ? await compressLogText(text) : Buffer.from(text, 'utf8')
+  }
+
+  const tempPath = `${target}.restore-${randomUUID().slice(0, 8)}`
+  await fsp.writeFile(tempPath, buffer)
+  const check = decodeLogBuffer(await fsp.readFile(tempPath), targetCompressed)
+  const lines = check.split('\n').filter((line) => line.trim().length > 0)
+  JSON.parse(lines[0])
+  await fsp.rename(tempPath, target)
+  await removeProjection(sessionId)
+  return { sessionId, restoredFrom: name, events: lines.length - 1 }
+}
+
+async function compressLogText(text) {
+  if (typeof zlib.zstdCompressSync !== 'function') throw new Error('当前 Node 运行时不支持 zstd')
+  const level = zlib.constants?.ZSTD_c_compressionLevel
+  return typeof level === 'number'
+    ? zlib.zstdCompressSync(Buffer.from(text, 'utf8'), { params: { [level]: 3 } })
+    : zlib.zstdCompressSync(Buffer.from(text, 'utf8'))
+}
+
+/* ------------------------------------------------------------------------- *
+ * HTTP surface.
+ * ------------------------------------------------------------------------- */
+
+const json = (status, value) =>
+  new Response(JSON.stringify(value), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+  })
+
+const fail = (status, message, extra) => json(status, { ok: false, message, ...extra })
+
+function readBody(request) {
+  return request.text().then((raw) => {
+    if (raw.length > MAX_BODY_BYTES) throw new Error('request body too large')
+    if (!raw.trim()) return {}
+    return JSON.parse(raw)
+  })
+}
+
+const idsOf = (payload) => {
+  const ids = payload?.ids ?? payload?.sessionIds
+  if (!Array.isArray(ids)) throw new Error('缺少会话 ID 列表')
+  return ids.filter((id) => typeof id === 'string' && SAFE_ID.test(id))
+}
+
+const turnsOf = (payload) => {
+  const turns = payload?.turns
+  if (!Array.isArray(turns)) throw new Error('缺少轮次列表')
+  return [...new Set(turns.filter((index) => Number.isInteger(index) && index >= 0))].sort((a, b) => a - b)
+}
+
+const messagesOf = (payload) => {
+  const messages = payload?.messages
+  if (!Array.isArray(messages)) return []
+  const seen = new Set()
+  const rows = []
+  for (const item of messages) {
+    if (!Number.isInteger(item?.turn) || item.turn < 0) throw new Error('消息缺少合法的轮次')
+    if (item.role !== 'user' && item.role !== 'assistant') throw new Error('消息缺少合法角色')
+    const key = `${item.turn}:${item.role}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    rows.push({ turn: item.turn, role: item.role })
+  }
+  return rows
+}
+
+async function handleRoute(ctx, request) {
+  const url = new URL(request.url, 'http://dsh.local')
+  const route = url.pathname.replace(/\/+$/, '')
+  const method = request.method ?? 'GET'
+
+  if (method === 'GET' && (route === ROUTE_PREFIX || route === `${ROUTE_PREFIX}/`)) {
+    return json(200, {
+      ok: true,
+      name,
+      operations: ['list', 'trash', 'messages', 'delete', 'archive', 'pin', 'restore', 'purge'],
+    })
+  }
+  if (method === 'GET' && route === `${ROUTE_PREFIX}/list`) {
+    return json(200, { ok: true, ...(await listSessions(ctx)) })
+  }
+  if (method === 'GET' && route === `${ROUTE_PREFIX}/trash`) {
+    return json(200, { ok: true, items: await listTrash() })
+  }
+  if (method === 'GET' && route === `${ROUTE_PREFIX}/messages`) {
+    const sessionId = url.searchParams.get('sessionId') ?? url.searchParams.get('id')
+    if (sessionId === null || !SAFE_ID.test(sessionId)) return fail(400, '缺少合法的会话 ID')
+    return json(200, { ok: true, ...(await messageDigest(ctx, sessionId)) })
+  }
+  if (method !== 'POST') return fail(404, '未知的接口')
+
+  let payload
+  try {
+    payload = await readBody(request)
+  } catch (error) {
+    return fail(400, `请求内容无法解析：${textOf(error)}`)
+  }
+  const action = route.slice(ROUTE_PREFIX.length + 1)
+
+  try {
+    if (action === 'delete') {
+      const ids = idsOf(payload)
+      const results = []
+      for (const id of ids) {
+        try {
+          results.push(await deleteSession(ctx, id))
+        } catch (error) {
+          results.push({ id, error: textOf(error) })
+        }
+      }
+      return json(200, { ok: true, results, failed: results.filter((row) => row.error).length })
+    }
+    if (action === 'restore' || action === 'purge') {
+      const trashIds = payload?.trashIds
+      if (!Array.isArray(trashIds)) throw new Error('缺少回收站条目')
+      const results = []
+      for (const trashId of trashIds) {
+        try {
+          results.push(action === 'restore' ? await restoreTrash(ctx, trashId) : await purgeTrash(trashId))
+        } catch (error) {
+          results.push({ trashId, error: textOf(error) })
+        }
+      }
+      return json(200, { ok: true, results, failed: results.filter((row) => row.error).length })
+    }
+    if (action === 'archive' || action === 'unarchive' || action === 'pin' || action === 'unpin') {
+      if (payload?.trashIds) throw new Error('not a trash action')
+      const ids = idsOf(payload)
+      const registry = service(ctx, 'workspaceRegistry')
+      const methodName = {
+        archive: 'archiveSession',
+        unarchive: 'unarchiveSession',
+        pin: 'pinSession',
+        unpin: 'unpinSession',
+      }[action]
+      if (typeof registry?.[methodName] !== 'function') {
+        return fail(501, `当前 DSH 核心没有 workspaceRegistry.${methodName} 接口`)
+      }
+      const results = []
+      for (const id of ids) {
+        try {
+          await registry[methodName](id, action === 'archive' ? { stopActivity: false } : undefined)
+          results.push({ id })
+        } catch (error) {
+          results.push({ id, error: textOf(error) })
+        }
+      }
+      return json(200, { ok: true, results, failed: results.filter((row) => row.error).length })
+    }
+    if (action === 'messages/delete') {
+      const sessionId = payload?.sessionId
+      if (typeof sessionId !== 'string' || !SAFE_ID.test(sessionId)) throw new Error('缺少合法的会话 ID')
+      const messages = messagesOf(payload)
+      const turns = Array.isArray(payload?.turns) ? turnsOf(payload) : []
+      return json(200, { ok: true, ...(await deleteMessages(ctx, sessionId, turns, messages)) })
+    }
+    if (action === 'messages/restore') {
+      const sessionId = payload?.sessionId
+      if (typeof sessionId !== 'string' || !SAFE_ID.test(sessionId)) throw new Error('缺少合法的会话 ID')
+      return json(200, { ok: true, ...(await restoreMessages(ctx, sessionId, payload?.backup)) })
+    }
+    if (action === 'messages/export') {
+      const sessionId = payload?.sessionId
+      if (typeof sessionId !== 'string' || !SAFE_ID.test(sessionId)) throw new Error('缺少合法的会话 ID')
+      const selected = payload?.turns === undefined ? undefined : turnsOf(payload)
+      return json(200, { ok: true, ...(await exportMessages(ctx, sessionId, selected)) })
+    }
+    return fail(404, '未知的操作')
+  } catch (error) {
+    warn(action, textOf(error))
+    return fail(400, textOf(error))
+  }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Plugin entry.
+ * ------------------------------------------------------------------------- */
+
+export function apply(ctx) {
+  const webServer = service(ctx, 'webServer')
+  const register = (callback) => {
+    if (typeof ctx.effect === 'function') {
+      try {
+        ctx.effect(callback)
+        return
+      } catch {
+        /* fall through to a bare call */
+      }
+    }
+    callback()
+  }
+
+  if (webServer !== undefined && typeof webServer.register === 'function') {
+    register(() =>
+      webServer.register({
+        kind: 'prefix',
+        path: ROUTE_PREFIX,
+        handler: async (req, res) => {
+          try {
+            const site = req.headers['sec-fetch-site']
+            if (site && site !== 'same-origin' && site !== 'none') {
+              res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' })
+              res.end(JSON.stringify({ ok: false, message: '拒绝跨站请求' }))
+              return
+            }
+            const response = await handleRoute(ctx, toRequest(req))
+            res.writeHead(response.status, Object.fromEntries(response.headers))
+            res.end(await response.text())
+          } catch (error) {
+            warn('route failed', textOf(error))
+            res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' })
+            res.end(JSON.stringify({ ok: false, message: textOf(error) }))
+          }
+        },
+      }),
+    )
+  } else {
+    warn('webServer unavailable; session-manager surface not registered')
+  }
+
+  // Trash expiry: once shortly after boot, then hourly.
+  const timers = []
+  try {
+    const boot = setTimeout(() => {
+      purgeExpired().catch((error) => warn('trash expiry failed', textOf(error)))
+    }, 3000)
+    boot?.unref?.()
+    timers.push(boot)
+    const hourly = setInterval(() => {
+      purgeExpired().catch((error) => warn('trash expiry failed', textOf(error)))
+    }, 60 * 60 * 1000)
+    hourly?.unref?.()
+    timers.push(hourly)
+  } catch {
+    /* timers are best-effort */
+  }
+  if (typeof ctx.effect === 'function') {
+    try {
+      ctx.effect(() => () => {
+        for (const timer of timers) clearTimeout(timer)
+      })
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/** Adapt a node http request into the fetch Request the router speaks. */
+function toRequest(req) {
+  const method = req.method ?? 'GET'
+  const streaming = method !== 'GET' && method !== 'HEAD'
+  return new Request(`http://dsh.local${req.url ?? ROUTE_PREFIX}`, {
+    method,
+    headers: Object.fromEntries(
+      Object.entries(req.headers).filter(([, value]) => typeof value === 'string'),
+    ),
+    body: streaming ? req : undefined,
+    duplex: 'half',
+  })
+}
+
+/* Test seam: pure helpers stay reachable without a running Host. */
+export const __test__ = {
+  encodeSegment,
+  projectKey,
+  splitZstdFrames,
+  decodeLogBuffer,
+  foldTurns,
+  deleteMessages,
+  restoreMessages,
+  deleteSession,
+  restoreTrash,
+  listSessions,
+  messageDigest,
+  exportMessages,
+  readSessionLog,
+  listTrash,
+  handleRoute,
+  dshHome,
+  trashRoot,
+  apply,
+}

@@ -1,0 +1,9 @@
+# dsh-session-manager — bundle patch.
+#
+# One dual-face plugin row: the node half (exports ".") registers the
+# /__dsh-session-manager HTTP surface on the Host's webServer; the `dsh.client`
+# manifest field makes the browser half (exports "./client") add the "会话管理"
+# section to Settings.
+- insert:
+    - id: session-manager
+      name: dsh-session-manager

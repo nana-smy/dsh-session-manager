@@ -1,0 +1,186 @@
+# dsh-session-manager
+
+DeepSeek Harness（DSH）插件。把豆包工作里那套「删除会话 + 批量管理消息」搬到 DSH：在 **设置 → 会话管理** 里统一管理整台机器上的对话，也能进到单个对话里多选消息批量处理。
+
+DSH 侧栏原本只有「归档」——归档只是隐藏，磁盘上的会话还在，也没有任何消息级编辑。这个插件补上这两件事。
+
+## 功能
+
+**会话右键菜单（和豆包一样在行上直接操作）**
+
+DSH 0.2.x 原生的会话菜单只有 置顶 / 重命名 / 分叉 / 复制 ID / 归档，没有删除。插件往同一个菜单里补：
+
+```text
+置顶            ← 原生
+重命名          ← 原生
+分叉 / 复制 ID  ← 原生
+归档 / 取消归档 ← 原生
+删除            ← 插件（红色、带分隔线，移入回收站，Toast 里可「撤销」）
+更多 →          ← 插件（导出 Markdown / 复制会话 ID）
+```
+
+- 删除走的是和面板同一条链路：会话目录整体挪进回收站，不会立刻销毁；Toast 上的「撤销」直接 `restore` 回来。
+- 分享链接没搬：DSH 是本地工作台，没有云端会话 ID，硬造一个链接下来只有本机能打开。用「导出 Markdown」替代，发给别人能直接看。
+- 入口是 `contextMenus.register({target:'session'})`，跟原生菜单共用一套注册表，不依赖侧栏 DOM，rc.8 之后也不受影响。
+
+**会话（所有对话 / 回收站 两个页签）**
+
+- 标题、工作区、最后活动时间、日志大小、会话 ID 一览；搜索标题 / ID / 路径；按「全部 / 进行中 / 已归档」过滤
+- 多选：复选框、Shift 连选、全选、反选
+- 批量删除 → 移入回收站，**30 天内可恢复**；彻底删除 / 清空回收站带二次确认
+- 批量归档 / 取消归档、批量置顶 / 取消置顶（走官方 `workspaceRegistry`，原生侧栏同步变化）
+- 导出清单（TSV：标题、ID、工作区、路径、更新时间、大小、归档状态）
+- 回收站条目显示删除时间、剩余天数、占用空间，可单条或批量恢复
+
+**消息（三个入口）**
+
+- 对话头部 **选择消息** 按钮（最显眼，0.1.4 起）
+- 对话右上角「…」→ 多选消息
+- 设置 → 会话管理 → 某行「消息」
+
+- 三者打开的是同一个浮动面板，盖在对话上；勾完复制 / 导出 / 删除，删完可撤销，Esc 关闭后回到对话
+
+- 按「轮」展示：每轮的提问、回复、时间、工具调用次数
+- **按条多选**：提问和回复各自一个勾选框，也能整轮勾选、全选/反选
+- 勾选后 **批量复制**（拼成 Markdown 直接进剪贴板）、**导出 Markdown**
+- **逐条删除**：勾中哪条就删哪条，提问和回复互不牵连；只有把同一轮的提问和回复都勾上，才会整轮移除
+- 删除前弹**应用内确认层**（标题、说明、取消、红色删除），不再调用浏览器原生 `confirm`；也会拦下「删到一条不剩」的操作
+- 删除后原会话原地重写，**会话 ID、标题和侧栏位置都不变**；原日志自动备份，抽屉版 Toast 里可 **撤销**，校验不过就保留原文件
+
+**行内勾选与单条删除（0.1.11）**
+
+除了浮动抽屉，也可以在对话里直接勾选，不必先打开面板：
+
+- 每条消息左侧固定栏位出现豆包式圆形勾选框：用户消息在气泡左侧，助手消息在回复正文左侧；不再有「选择这条」文字行，也没有轮尾的「选择整轮」行
+- 选择期间内容列自动留出 38px 左侧栏，勾选框用视口浮层绘制，消息重渲染或滚动时不会消失；滚动、窗口缩放、消息增删都会重新测量位置
+- 勾选后底部浮出操作条：「已选 N 条」+ 复制 / 导出 / 删除 / 退出选择
+- 复制和导出只包含选中的提问或回复，并过滤模型的思考块，不会把 reasoning 带进 Markdown
+- 删除按**单条消息**执行：勾选提问只删提问，勾选回复只删回复；同一轮两侧都勾选才会整轮移除。删除前弹应用内确认层，删完留在当前会话
+- 当前会话原地重写日志：**会话 ID、标题和侧栏位置都不变**，不会新建分支，也不会把原会话丢进回收站；原日志自动备份，删除后 Toast 可「撤销」
+- 宿主先停掉 live 会话、备份日志、过滤掉选中的消息事件并重排 seq，再清投影缓存；前端重载同一会话，统计与正文一起刷新，不用切走页面
+
+![行内勾选](docs/verified-inline-mode.png)
+
+深色主题与选中态：
+
+![深色勾选](docs/verified-inline-dark.png)
+
+应用内确认层（不再用系统 confirm）：
+
+![应用内确认](docs/verified-confirm-modal.png)
+
+只删第一条提问、保留同轮回复（同一会话、标题和 ID 不变）：
+
+![单条删除提问](docs/verified-single-user.png)
+
+只删第一条回复、保留同轮提问（刷新页面后结果不变）：
+
+![单条删除回复](docs/verified-single-assistant.png)
+
+## 安装
+
+先启动 DSH Web：
+
+```bash
+npx @deepseek-ai/dsh web
+```
+
+从 npm / GitHub 安装：
+
+```bash
+dsh plugin --profile web add dsh-session-manager
+# 或
+dsh plugin --profile web add github:<owner>/dsh-session-manager
+```
+
+从本地目录安装（开发时最方便）：
+
+```bash
+dsh plugin --profile web add /path/to/dsh-session-manager
+```
+
+装完重启 `dsh web`，打开 **设置 → 会话管理**。`--profile` 换成你实际用的 Profile 名。
+
+## 数据怎么动
+
+| 操作 | 磁盘上的实际行为 |
+| --- | --- |
+| 删除会话 | 整个会话目录 `~/.dsh/sessions/<cwd组>/<会话ID>/` 移入 `~/.dsh/storages/session-manager/trash/<条目>/`，附 `meta.json`（原路径、投影缓存、所属工作区）；再清投影缓存、从工作区账本摘除、归档/置顶集合清掉，并广播 `api-session/removed` |
+| 恢复会话 | 原目录搬回原位，投影缓存按 `meta.json` 复原；原工作区还在就重新挂回，否则落到未分组 |
+| 删除消息 | 停掉该会话（先 `dispose` 让写缓冲刷盘）→ 备份原日志到 `~/.dsh/storages/session-manager/backups/` → 删掉选中轮次的事件 → **重排 seq 保持连续** → 写临时文件并解析校验 → 原子替换 → 删投影缓存让它从日志重折 |
+
+几个刻意的设计：
+
+- **回收站是移动而不是 `rm -rf`**。豆包工作式的删除应该能反悔，所以默认 30 天可恢复；确需立刻抹掉可设 `DSH_SESSION_MANAGER_HARD_DELETE=1`。
+- **单条删除仍保持日志合法**。删除提问只摘 `user/message`，删除回复摘 `assistant/*` + 工具/步骤事件，`turn/start`、`turn/end` 和另一侧消息保留；同一轮两侧都选才整轮摘除。所有分支都会重排 seq，重写后先解析校验再原子替换。
+- **多帧 zstd 必须拆帧解压**。DSH 每写一批事件就追加一个独立 zstd 帧，`zstdDecompressSync(整份 buffer)` 只会解出第一帧——照抄这种写法会「读得到标题、一条消息都没有」。这里按魔数 `28 B5 2F FD` 切帧逐个解压再拼接。
+- **不手改 `workspace.json`**。工作区记账全部走官方 `detachSession / unarchiveSession / unpinSession`。
+
+## HTTP 接口
+
+宿主端注册在 `ctx.webServer`（前缀 `/__dsh-session-manager`），只接受同源请求：
+
+```text
+GET  /list                     会话行（标题、工作区、时间、大小、归档/置顶/进行中）
+GET  /trash                    回收站条目
+GET  /messages?sessionId=…     单会话按轮的消息摘要
+POST /delete         {ids}        移入回收站
+POST /archive        {ids}        归档
+POST /unarchive      {ids}        取消归档
+POST /pin            {ids}        置顶
+POST /unpin          {ids}        取消置顶
+POST /restore        {trashIds}   恢复
+POST /purge          {trashIds}   彻底删除
+POST /messages/delete {sessionId, messages?:[{turn,role}], turns?} 单条或整轮删除，返回备份文件名
+POST /messages/restore {sessionId, backup} 用备份撤销刚才的删除
+POST /messages/export {sessionId, turns}   导出 Markdown
+```
+
+## 兼容性
+
+- 需要 DSH Web 端（`dsh.client.platform: web`），插件依赖 `webServer`、`sessionPersistence`；`workspaceRegistry`、`sessions` 为软依赖，缺了会降级（归档/置顶按钮报明确错误，删会话照样能挪目录）。
+- 宿主端 Node 需要带 zstd（Node ≥ 22.15）。不支持的运行环境里会话管理仍可用，消息视图会明确报「当前 Node 运行时不支持 zstd」。
+- 行菜单走 `contextMenus` 服务（`inject: ['slots','contextMenus']`）。0.1.4 及以前只声明了 `slots`，`ctx.contextMenus` 取不到、菜单项静默没注册，表现就是「装了没功能」；0.1.5 已修。
+- 会话正在跑时不建议重写消息：插件会先停掉该会话再改，改完下次打开就是新内容。
+
+## 实测验证
+
+已在真实运行时 `@deepseek-ai/dsh@0.2.2-rc.5` 上装过一遍（临时 `DSH_HOME`，`dsh plugin --profile web add <目录>`）：
+
+- 宿主端加载成功，`GET /__dsh-session-manager/list` 返回 `{"ok":true,"rows":[],"trashCount":0}`；
+- 客户端包出现在启动清单里（`dsh-session-manager/client.js`），浏览器加载 200、无 console 报错；
+- **设置 → 会话管理** 面板正常渲染，见 `docs/verified-settings-panel.png`；
+- 0.1.11 单条消息删除 + 应用内确认层：删除不再使用 `window.confirm`；勾选提问/回复可分别删除，同一轮两侧都选才整轮移除；删除后选择条立即退出，正文在后台重载。真实页面复测单删提问、单删回复、取消、删空拦截、刷新持久化均通过；修复了只传 `messages` 时宿主仍强制读取 `turns` 导致的「缺少轮次列表」。
+- 0.1.10 行内删除改为**原会话原地重写**：不再 fork、不出现 `(1)` 分支，会话 ID / 标题 / 侧栏位置保持不变；删除后前端 `resync` 同一会话并清掉旧投影行，正文、轮次统计和标题一起刷新。真实页面复测：删首轮、删末轮、取消确认、单轮拒删、刷新后持久化均通过。
+- 0.1.5 在真实页面确认 `ctx.contextMenus` 可用（`menus:true`），会话行菜单的「多选消息 / 删除 / 更多」得以注册。
+- 0.1.6 用真实 GLM-4.7-Flash 会话跑通全链路：会话行菜单（含 更多 子菜单）、对话头「选择消息」、消息面板勾选/复制/导出、删整轮 + Toast 撤销、批量删会话进回收站、回收站恢复。截图见 `docs/verified-*.png`。
+- 同时修了三处实测才暴露的问题：消息面板被输入框的 `transform` 容器裁在底部（改用 portal 挂到 body）、面板与 Toast 缺少 `translate`/层级导致点了没字、投影缓存 v7 的标题读不到（`record.rows`）。
+
+## 开发
+
+```bash
+npm install        # 只为测试装 react / react-dom
+npm test           # 14 项：宿主 11 + 客户端渲染 1 + jsdom 交互 2
+```
+
+- `index.js` — 宿主端：会话索引、回收站、消息折叠/重写、HTTP 路由
+- `client.js` — 浏览器端：`window.__ModuleLoader__.load` + React，无构建步骤
+- `test/host.test.mjs` — 真造多帧 zstd 日志，跑删除/重写/恢复
+- `test/client.test.mjs` / `test/client-flow.test.mjs` — react-dom/server 渲染 + jsdom 里点完「选中 → 确认 → 删除」全流程
+
+## 已知边界
+
+- 消息删除会改变历史，已经派生的模型上下文不会自动重算；正在进行的会话会先被停掉。
+- 会话 ID 必须是文件系统安全的形式（`[A-Za-z0-9][A-Za-z0-9._:@~-]*`），DSH 生成的 ID 都满足。
+- 备份目录不会自动清理，长期使用请偶尔手动清空 `~/.dsh/storages/session-manager/backups/`。
+
+## English
+
+A DSH (DeepSeek Harness) plugin that brings Doubao-Work-style conversation handling to DSH: delete conversations for real (into a 30-day recycle bin that can restore them), and batch-manage messages inside one conversation.
+
+- **会话管理** lives in Settings with two tabs: all conversations (search, filter, multi-select with Shift-range/select-all, batch delete/archive/unarchive/pin, TSV export) and the recycle bin (restore, purge, empty).
+- **Messages** opens per conversation: turns are listed with question, answer, time and tool-call count; select any and copy, export Markdown, or delete. Deleting removes the whole turn, rewrites and renumbers the JSONL log, keeps a timestamped backup, verifies the new artifact by re-parsing it before replacing the original, and drops the projection cache so the next read refolds from the log.
+- Session deletion moves the session directory into `~/.dsh/storages/session-manager/trash/` with a `meta.json`; workspace accounting goes through the official `detachSession / unarchiveSession / unpinSession` methods only.
+- Multi-frame zstd is split by the `28 B5 2F FD` magic before decompression — decompressing the whole buffer would silently return only the first batch.
+
+Install: `dsh plugin --profile web add dsh-session-manager` (or a local path), then restart `dsh web` and open Settings → 会话管理.

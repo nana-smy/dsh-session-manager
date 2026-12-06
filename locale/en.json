@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session manager",
+    "description": "Delete conversations (with a 30-day recycle bin) and batch-manage messages inside one conversation: multi-select, copy, export Markdown, delete by turn with an automatic backup."
+  }
+}
