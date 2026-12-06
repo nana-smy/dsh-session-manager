@@ -1824,6 +1824,12 @@ window.__ModuleLoader__.load({
     --smx-hover: var(--dsw-alias-interactive-bg-hover, rgba(255,255,255,.08));
     --smx-surface: var(--dsw-alias-bg-layer-3, #232323);
   }
+  .smx-inline-bar {
+    --smx-fg: var(--dsw-alias-label-primary, #e8e8e8);
+    --smx-fg2: var(--dsw-alias-label-secondary, #b4b4b4);
+    --smx-line: var(--dsw-alias-border-l2, rgba(255,255,255,.16));
+    --smx-surface: var(--dsw-alias-bg-layer-3, #232323);
+  }
   .smx-btn-primary { color: #fff; }
 }
 .smx-rail-mark {
