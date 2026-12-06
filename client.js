@@ -720,7 +720,7 @@ window.__ModuleLoader__.load({
       return h(React.Fragment, null, rail, body, dialog, toastNode)
     }
 
-    function MessagePicker({ request, translate }) {
+    function MessagePicker({ request, translate, ctx }) {
       const [detail, setDetail] = useState(null)
       const [error, setError] = useState('')
       const [toast, setToast] = useState(null)
@@ -784,6 +784,11 @@ window.__ModuleLoader__.load({
           translate,
           onClose: close,
           onRefresh: load,
+          onSessionChanged: () => {
+            setTimeout(() => {
+              if (ctx) void reloadSessionInPlace(ctx, request.sessionId).catch(() => {})
+            }, 900)
+          },
           onToast: say,
         }),
         error ? h('div', { className: 'smx-error smx-floating-error' }, translate('操作失败：{msg}').replace('{msg}', error)) : null,
@@ -799,11 +804,11 @@ window.__ModuleLoader__.load({
       return content
     }
 
-    function MessagePickerHost({ translate }) {
+    function MessagePickerHost({ translate, ctx }) {
       const [request, setRequest] = useState(pickerStore.get())
       useEffect(() => pickerStore.subscribe(() => setRequest(pickerStore.get())), [])
       if (request === null) return null
-      return h(MessagePicker, { key: request.sessionId, request, translate })
+      return h(MessagePicker, { key: request.sessionId, request, translate, ctx })
     }
 
     function HeaderSelectButton({ sessionId, translate }) {
@@ -898,7 +903,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function MessagesDrawer({ detail, translate, onClose, onRefresh, onToast }) {
+    function MessagesDrawer({ detail, translate, onClose, onRefresh, onSessionChanged, onToast }) {
       const [busy, setBusy] = useState('')
       const [error, setError] = useState('')
       const [confirm, setConfirm] = useState(null)
@@ -1031,11 +1036,13 @@ window.__ModuleLoader__.load({
                         await requirement('messages/restore', { sessionId: detail.sessionId, backup: data.backup })
                         onToast(translate('已撤销删除'))
                         onRefresh()
+                        if (typeof onSessionChanged === 'function') onSessionChanged()
                       },
                     }
                   : null,
               )
               onRefresh()
+              if (typeof onSessionChanged === 'function') onSessionChanged()
             } catch {
               /* shown below */
             }
@@ -1740,6 +1747,11 @@ window.__ModuleLoader__.load({
 .smx-foot { color: var(--smx-fg3); font-size: 12px; }
 
 .smx-mask {
+  --smx-fg: var(--dsw-alias-label-primary, #1f2329);
+  --smx-fg3: var(--dsw-alias-label-tertiary, #8f959e);
+  --smx-surface: var(--dsw-alias-bg-layer-3, #fff);
+  --smx-error: var(--dsw-alias-state-error-primary, #d83931);
+  --smx-hover-danger: var(--dsw-alias-interactive-bg-hover-danger, rgba(245,63,63,.08));
   position: fixed; inset: 0; background: rgba(0,0,0,.32); z-index: 1000;
   display: flex; align-items: center; justify-content: center; padding: 24px;
 }
@@ -1799,6 +1811,11 @@ window.__ModuleLoader__.load({
   border-radius: 999px; z-index: 1300; pointer-events: auto;
 }
 @media (prefers-color-scheme: dark) {
+  .smx-mask {
+    --smx-fg: var(--dsw-alias-label-primary, #e8e8e8);
+    --smx-fg3: var(--dsw-alias-label-tertiary, #8b8b8b);
+    --smx-surface: var(--dsw-alias-bg-layer-3, #232323);
+  }
   .smx-root {
     --smx-fg: var(--dsw-alias-label-primary, #e8e8e8);
     --smx-fg2: var(--dsw-alias-label-secondary, #b4b4b4);
@@ -2060,7 +2077,7 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
                 id: 'dsh-session-manager.picker',
                 order: 50,
               },
-              (props) => h(MessagePickerHost, { translate }),
+              (props) => h(MessagePickerHost, { translate, ctx }),
             ),
             ctx.slots.register(
               {
