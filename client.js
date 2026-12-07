@@ -411,22 +411,31 @@ window.__ModuleLoader__.load({
     }
 
     /** Doubao-style circular checkbox drawn in the message's left rail. */
-    function RailCheck({ checked, label, onChange, top, left }) {
+    function RailCheck({ checked, label, onChange, top, left, box }) {
       return h(
-        'label',
-        {
-          className: 'smx-rail-mark',
-          style: { top: `${top}px`, left: `${left}px` },
-          title: label,
-        },
-        h('input', {
-          type: 'checkbox',
-          className: 'smx-rail-input',
-          checked,
-          onChange,
-          'aria-label': label,
+        'div',
+        { className: 'smx-rail-item' },
+        h('div', {
+          className: checked ? 'smx-rail-halo smx-rail-halo-on' : 'smx-rail-halo',
+          style: box,
+          'aria-hidden': 'true',
         }),
-        h('span', { className: 'smx-rail-tick', 'aria-hidden': 'true' }),
+        h(
+          'label',
+          {
+            className: 'smx-rail-mark',
+            style: { top: `${top}px`, left: `${left}px` },
+            title: label,
+          },
+          h('input', {
+            type: 'checkbox',
+            className: 'smx-rail-input',
+            checked,
+            onChange,
+            'aria-label': label,
+          }),
+          h('span', { className: 'smx-rail-tick', 'aria-hidden': 'true' }),
+        ),
       )
     }
 
@@ -457,7 +466,17 @@ window.__ModuleLoader__.load({
             if (user) {
               const rect = user.getBoundingClientRect()
               if (rect.bottom > -40 && rect.top < window.innerHeight + 40) {
-                seen.push({ key: `${turn.index}:user`, top: rect.top + 9, left: rect.left + 9 })
+                seen.push({
+                  key: `${turn.index}:user`,
+                  top: rect.top + 9,
+                  left: rect.left + 9,
+                  box: {
+                    top: `${rect.top - 4}px`,
+                    left: `${rect.left - 8}px`,
+                    width: `${rect.width + 16}px`,
+                    height: `${rect.height + 8}px`,
+                  },
+                })
               }
             }
             const assistants = document.querySelectorAll(
@@ -467,7 +486,17 @@ window.__ModuleLoader__.load({
             if (assistant) {
               const rect = assistant.getBoundingClientRect()
               if (rect.bottom > -40 && rect.top < window.innerHeight + 40) {
-                seen.push({ key: `${turn.index}:assistant`, top: rect.top - 7, left: rect.left + 9 })
+                seen.push({
+                  key: `${turn.index}:assistant`,
+                  top: rect.top - 7,
+                  left: rect.left + 9,
+                  box: {
+                    top: `${rect.top - 10}px`,
+                    left: `${rect.left - 10}px`,
+                    width: `${rect.width + 20}px`,
+                    height: `${rect.height + 14}px`,
+                  },
+                })
               }
             }
           }
@@ -504,6 +533,7 @@ window.__ModuleLoader__.load({
         checked: store.selection.has(box.key),
         label: translate('选择这条'),
         onChange: () => store.toggle(box.key),
+        box: box.box,
       }))
     }
 
@@ -1797,7 +1827,10 @@ window.__ModuleLoader__.load({
   position: fixed; left: 50%; top: 18px; transform: translateX(-50%);
   z-index: 1300; max-width: 640px; box-shadow: 0 8px 24px rgba(0,0,0,.18);
 }
-.smx-bubble-on { outline: 1px solid var(--dsw-alias-brand-primary, #4e6bff); outline-offset: -1px; }
+.smx-bubble-on {
+  background: rgba(77,107,254,.06);
+  box-shadow: inset 0 0 0 1px var(--dsw-alias-brand-primary, #4e6bff), 0 4px 14px rgba(31,35,41,.08);
+}
 .smx-toast-text { flex: 1 1 auto; }
 .smx-toast-action {
   border: 0; background: transparent; padding: 0 2px; cursor: pointer;
@@ -1830,7 +1863,21 @@ window.__ModuleLoader__.load({
     --smx-line: var(--dsw-alias-border-l2, rgba(255,255,255,.16));
     --smx-surface: var(--dsw-alias-bg-layer-3, #232323);
   }
+  .smx-rail-halo-on {
+    background: rgba(110,140,255,.10); border-color: rgba(132,158,255,.55);
+    box-shadow: 0 6px 18px rgba(0,0,0,.42), inset 0 0 0 1px rgba(255,255,255,.04);
+  }
   .smx-btn-primary { color: #fff; }
+}
+.smx-rail-item { display: contents; }
+.smx-rail-halo {
+  position: fixed; z-index: 950; pointer-events: none;
+  border: 1px solid transparent; border-radius: 12px; opacity: 0;
+  transition: opacity .12s ease, box-shadow .12s ease;
+}
+.smx-rail-halo-on {
+  opacity: 1; background: rgba(77,107,254,.055); border-color: rgba(77,107,254,.38);
+  box-shadow: 0 4px 16px rgba(31,35,41,.10), inset 0 0 0 1px rgba(255,255,255,.35);
 }
 .smx-rail-mark {
   position: fixed; z-index: 1100;
