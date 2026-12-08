@@ -88,6 +88,41 @@ function dshHome() {
 const sessionsRoot = () => path.join(dshHome(), 'sessions')
 const trashRoot = () => path.join(dshHome(), 'storages', 'session-manager', 'trash')
 const backupRoot = () => path.join(dshHome(), 'storages', 'session-manager', 'backups')
+const UNDO_WINDOW_MS = 5 * 60 * 1000
+const BACKUP_NAME = /^[A-Za-z0-9_-]+\.\d{14}\.jsonl(\.zstd)?$/
+
+/**
+ * Delete backups that are past the five minute undo window. The restore route
+ * also checks the file's age, so a slow cleanup tick can never resurrect a
+ * message after the deadline.
+ */
+async function pruneExpiredBackups(now = Date.now()) {
+  let entries
+  try {
+    entries = await fsp.readdir(backupRoot())
+  } catch (error) {
+    if (error?.code === 'ENOENT') return 0
+    throw error
+  }
+  let removed = 0
+  for (const name of entries) {
+    if (!BACKUP_NAME.test(name)) continue
+    const file = path.join(backupRoot(), name)
+    let stat
+    try {
+      stat = await fsp.stat(file)
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue
+      throw error
+    }
+    if (now - stat.mtimeMs <= UNDO_WINDOW_MS) continue
+    await fsp.unlink(file).catch((error) => {
+      if (error?.code !== 'ENOENT') throw error
+    })
+    removed += 1
+  }
+  return removed
+}
 const projCacheDir = () => path.join(dshHome(), 'storages', 'session_projcache', 'sessions')
 
 /* ------------------------------------------------------------------------- *
@@ -948,6 +983,7 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
   }
   let kept = []
   let keptMessages = 0
+  const deletedSeqs = new Set()
   for (const event of liveLog.events) {
     const explicit = turnIndexOf(event)
     let index = explicit
@@ -957,16 +993,43 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
         if (turn.events.includes(event)) index = turnIndex
       }
     }
-    if (index >= 0 && (selected.includes(index) || wholeTurns.has(index))) continue
-    const roles = index >= 0 ? rolesByTurn.get(index) : undefined
-    if (roles !== undefined) {
-      if (event?.type === 'user/message' && roles.has('user')) continue
-      if (roles.has('assistant') && isAssistantSide(event)) continue
+    const drop = (index >= 0 && (selected.includes(index) || wholeTurns.has(index)))
+      || (rolesByTurn.get(index)?.has('user') && event?.type === 'user/message')
+      || (rolesByTurn.get(index)?.has('assistant') && isAssistantSide(event))
+    if (drop) {
+      if (Number.isSafeInteger(event?.seq)) deletedSeqs.add(event.seq)
+      continue
     }
     kept.push(event)
     if (event?.type === 'user/message' || event?.type === 'assistant/message' || event?.type === 'assistant/chunk') keptMessages += 1
   }
   if (keptMessages === 0) throw new Error('至少保留一条消息；要清空请直接删除整个会话')
+  // Compaction summaries are single model-written text blocks. If one shadowed
+  // a deleted message, there is no reliable way to cut only those sentences
+  // out, so invalidate that summary and its replacement whole. The original
+  // surviving messages are still in the log and become visible again; the
+  // backup keeps the compacted form for undo.
+  if (deletedSeqs.size > 0) {
+    const affectedCompactions = new Set()
+    for (const event of liveLog.events) {
+      if (event?.type !== 'compaction/summary') continue
+      const shadowed = event?.data?.shadowedSeqs
+      if (!Array.isArray(shadowed) || !shadowed.some((seq) => deletedSeqs.has(seq))) continue
+      if (typeof event?.data?.compactionId === 'string') affectedCompactions.add(event.data.compactionId)
+    }
+    kept = kept.filter((event) => {
+      const type = typeof event?.type === 'string' ? event.type : ''
+      if (type.startsWith('compaction/')) {
+        if (event?.data?.compactionId !== undefined && affectedCompactions.has(event.data.compactionId)) return false
+        const shadowed = event?.data?.shadowedSeqs
+        if (Array.isArray(shadowed) && shadowed.some((seq) => deletedSeqs.has(seq))) return false
+      }
+      if (event?.surfaceOp?.op === 'replace'
+        && Array.isArray(event?.sourceEventSeqs)
+        && event.sourceEventSeqs.some((seq) => deletedSeqs.has(seq))) return false
+      return true
+    })
+  }
   // A fork inherits the parent's pending-input queue, whose splice events can
   // reference a deleted message or lose the insert that balanced a remaining
   // removal. The child starts as a fresh branch, so drop the whole queue rather
@@ -1009,6 +1072,7 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
 
   const backupDir = backupRoot()
   await fsp.mkdir(backupDir, { recursive: true })
+  await pruneExpiredBackups().catch(() => undefined)
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
   const backupName = `${sessionId}.${stamp}${liveLog.compressed ? '.jsonl.zstd' : '.jsonl'}`
   await fsp.copyFile(liveLog.log, path.join(backupDir, backupName))
@@ -1108,7 +1172,11 @@ async function restoreMessages(ctx, sessionId, backup) {
   }
   if (!name.startsWith(`${sessionId}.`)) throw new Error('备份不属于这个会话')
   const file = path.join(backupRoot(), name)
-  await fsp.access(file)
+  const stat = await fsp.stat(file)
+  if (Date.now() - stat.mtimeMs > UNDO_WINDOW_MS) {
+    await fsp.unlink(file).catch(() => undefined)
+    throw new Error('备份已超过 5 分钟，撤销已失效')
+  }
 
   const source = file.endsWith('.zstd')
   await disposeLive(ctx, sessionId)
@@ -1130,6 +1198,7 @@ async function restoreMessages(ctx, sessionId, backup) {
   JSON.parse(lines[0])
   await fsp.rename(tempPath, target)
   await removeProjection(sessionId)
+  await fsp.unlink(file).catch(() => undefined)
   return { sessionId, restoredFrom: name, events: lines.length - 1 }
 }
 
@@ -1356,6 +1425,16 @@ export function apply(ctx) {
     }, 60 * 60 * 1000)
     hourly?.unref?.()
     timers.push(hourly)
+    const pruneBoot = setTimeout(() => {
+      pruneExpiredBackups().catch((error) => warn('backup expiry failed', textOf(error)))
+    }, 3000)
+    pruneBoot?.unref?.()
+    timers.push(pruneBoot)
+    const pruneEveryMinute = setInterval(() => {
+      pruneExpiredBackups().catch((error) => warn('backup expiry failed', textOf(error)))
+    }, 60 * 1000)
+    pruneEveryMinute?.unref?.()
+    timers.push(pruneEveryMinute)
   } catch {
     /* timers are best-effort */
   }

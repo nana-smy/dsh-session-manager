@@ -553,6 +553,7 @@ window.__ModuleLoader__.load({
       return lines.join('\n')
     }
 
+    const UNDO_WINDOW_MS = 5 * 60 * 1000
     let inlineUndoNode = null
     function showUndoToast(text, label, run, done) {
       if (typeof document === 'undefined') return
@@ -567,6 +568,11 @@ window.__ModuleLoader__.load({
       action.type = 'button'
       action.className = 'smx-toast-action'
       action.textContent = label
+      const closeButton = document.createElement('button')
+      closeButton.type = 'button'
+      closeButton.className = 'smx-toast-close'
+      closeButton.setAttribute('aria-label', '关闭')
+      closeButton.textContent = '×'
       let expired = false
       const close = () => {
         expired = true
@@ -584,13 +590,16 @@ window.__ModuleLoader__.load({
           action.disabled = false
         }
       })
+      closeButton.addEventListener('click', close)
       node.appendChild(body)
       node.appendChild(action)
+      node.appendChild(closeButton)
       document.body.appendChild(node)
       inlineUndoNode = node
+      node.title = '删除后 5 分钟内可撤销'
       setTimeout(() => {
         if (!expired) close()
-      }, 8000)
+      }, UNDO_WINDOW_MS)
     }
 
     function InlineBar({ translate, deleteMessages, restoreMessages }) {
@@ -1838,6 +1847,10 @@ window.__ModuleLoader__.load({
 .smx-toast-action {
   border: 0; background: transparent; padding: 0 2px; cursor: pointer;
   color: #9db4ff; font: inherit; font-weight: 600;
+}
+.smx-toast-close {
+  border: 0; background: transparent; padding: 0 2px 0 6px; cursor: pointer;
+  color: rgba(255,255,255,.55); font: inherit; line-height: 1;
 }
 .smx-bubble-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow: auto; }
 

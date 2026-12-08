@@ -322,3 +322,35 @@ test('deleting turns drops delivery markers instead of leaving dangling throughS
   assert.equal(log.events.some((event) => String(event.type).startsWith('session-log-deepseek/')), false)
   assert.deepEqual(log.events.map((event) => event.seq), log.events.map((_, index) => index))
 })
+
+
+test('a deletion backup cannot be restored after five minutes', async () => {
+  const id = 'session-expiry-0001'
+  await writeSession({ id })
+  const removed = await manager.__test__.deleteMessages({ emit() {} }, id, [0])
+  const old = new Date(Date.now() - 6 * 60 * 1000)
+  await fsp.utimes(removed.backup, old, old)
+  await assert.rejects(
+    () => manager.__test__.restoreMessages({ emit() {} }, id, removed.backup),
+    /5 分钟/,
+  )
+})
+
+
+test('deleting a compacted message invalidates that summary; undo restores it', async () => {
+  const id = 'session-compaction-0001'
+  const compacted = [
+    ...events,
+    { seq: 10, time: 1765000011000, type: 'compaction/summary', data: { compactionId: 'c1', shadowedSeqs: [1, 2], shadowedRange: { start: 1, end: 2 }, summary: [{ type: 'text', text: '摘要里包含第一轮内容' }] } },
+    { seq: 11, time: 1765000012000, type: 'user/message', sourceEventSeqs: [1, 2], surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 }, data: { id: 'summary-message', content: [{ type: 'text', text: '摘要里包含第一轮内容' }] } },
+  ]
+  await writeSession({ id, eventList: compacted })
+  const removed = await manager.__test__.deleteMessages({ emit() {} }, id, [0])
+  const after = await manager.__test__.readSessionLog(id)
+  assert.ok(!after.events.some((event) => event.type === 'compaction/summary'))
+  assert.ok(!after.events.some((event) => event.surfaceOp?.op === 'replace'))
+  assert.ok(!JSON.stringify(after.events).includes('摘要里包含第一轮内容'))
+  await manager.__test__.restoreMessages({ emit() {} }, id, removed.backup)
+  const undone = await manager.__test__.readSessionLog(id)
+  assert.ok(undone.events.some((event) => event.type === 'compaction/summary'))
+})

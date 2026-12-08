@@ -150,6 +150,7 @@ POST /messages/export {sessionId, turns}   导出 Markdown
 - 宿主端加载成功，`GET /__dsh-session-manager/list` 返回 `{"ok":true,"rows":[],"trashCount":0}`；
 - 客户端包出现在启动清单里（`dsh-session-manager/client.js`），浏览器加载 200、无 console 报错；
 - **设置 → 会话管理** 面板正常渲染，见 `docs/verified-settings-panel.png`；
+- 0.1.16 删除窗口改为 5 分钟：备份超过 5 分钟后无法恢复，后台定时清理；行内「撤销」Toast 同步保留 5 分钟并带关闭按钮。删除消息时若命中已压缩摘要，整条摘要及对应替换节点失效（原消息仍在日志里，保留消息不会丢）；撤销仍用整份备份还原，包括摘要。
 - 0.1.15 修复真实 DSH 会话删除后正文报 `delivery throughSeq must precede its marker` 的问题：删除消息重写日志时，DSH 的 `session-log-deepseek/delivery-accepted` 运行态标记也带有序号引用，原先只重排事件自身 `seq`，标记里的 `throughSeq` 变成悬空值，刷新正文即失败。现在重写时直接丢弃这类运行态标记，保留全部对话事件。新增对应回归测试。同时把行内删除后的「撤销」Toast 改到 body 级，避免选择条卸载时一并消失；撤销按钮固定为亮蓝色，不再被深色变量解析成近黑色。深色模式不再只依赖 `prefers-color-scheme`，改为识别 DSH 的 `data-ds-dark-theme` / `data-ds-theme-source="dark"`，选择条、确认层和选中阴影在应用内切深色时同步变暗。
 - 0.1.14 行内勾选增加豆包式选中阴影框：选中消息外包一层浅蓝底、1px 品牌色圆角边和柔和投影，未选中不显示；深色模式同步换成半透明深色底与深投影。选择条和左侧圆形勾选保留。
 - 0.1.13 修复深色模式下底部「已选 N 条 / 复制 / 导出 / 删除」选择条仍是白底的问题：选择条与确认弹层一样挂在 portal 外，深色变量没有作用到 `.smx-inline-bar`。真实深色主题下复测，选择条、确认层与「删除」按钮均正确切换为深色/红色。
