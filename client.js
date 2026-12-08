@@ -719,6 +719,9 @@ window.__ModuleLoader__.load({
                     const data = await deleteMessages(sessionId, parts)
                     const message = translate('已删除 {n} 条消息').replace('{n}', String(parts.length))
                     if (data && data.backup) {
+                      // Keep the undo affordance alive after the inline bar
+                      // unmounts: it lives at body level, not inside the bar's
+                      // React tree.
                       showUndoToast(message, translate('撤销'), async () => {
                         await restoreMessages(sessionId, data.backup)
                       }, translate('已撤销删除'))
@@ -1834,7 +1837,7 @@ window.__ModuleLoader__.load({
 .smx-toast-text { flex: 1 1 auto; }
 .smx-toast-action {
   border: 0; background: transparent; padding: 0 2px; cursor: pointer;
-  color: var(--dsw-alias-brand-primary, #9db4ff); font: inherit; font-weight: 600;
+  color: #9db4ff; font: inherit; font-weight: 600;
 }
 .smx-bubble-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow: auto; }
 
@@ -1869,6 +1872,35 @@ window.__ModuleLoader__.load({
   }
   .smx-btn-primary { color: #fff; }
 }
+body[data-ds-dark-theme] .smx-mask,
+html[data-ds-theme-source="dark"] .smx-mask {
+  --smx-fg: var(--dsw-alias-label-primary, #e8e8e8);
+  --smx-fg3: var(--dsw-alias-label-tertiary, #8b8b8b);
+  --smx-surface: var(--dsw-alias-bg-layer-3, #232323);
+}
+body[data-ds-dark-theme] .smx-root,
+html[data-ds-theme-source="dark"] .smx-root {
+  --smx-fg: var(--dsw-alias-label-primary, #e8e8e8);
+  --smx-fg2: var(--dsw-alias-label-secondary, #b4b4b4);
+  --smx-fg3: var(--dsw-alias-label-tertiary, #8b8b8b);
+  --smx-line: var(--dsw-alias-border-l2, rgba(255,255,255,.16));
+  --smx-hover: var(--dsw-alias-interactive-bg-hover, rgba(255,255,255,.08));
+  --smx-surface: var(--dsw-alias-bg-layer-3, #232323);
+}
+body[data-ds-dark-theme] .smx-inline-bar,
+html[data-ds-theme-source="dark"] .smx-inline-bar {
+  --smx-fg: var(--dsw-alias-label-primary, #e8e8e8);
+  --smx-fg2: var(--dsw-alias-label-secondary, #b4b4b4);
+  --smx-line: var(--dsw-alias-border-l2, rgba(255,255,255,.16));
+  --smx-surface: var(--dsw-alias-bg-layer-3, #232323);
+}
+body[data-ds-dark-theme] .smx-rail-halo-on,
+html[data-ds-theme-source="dark"] .smx-rail-halo-on {
+  background: rgba(110,140,255,.10); border-color: rgba(132,158,255,.55);
+  box-shadow: 0 6px 18px rgba(0,0,0,.42), inset 0 0 0 1px rgba(255,255,255,.04);
+}
+body[data-ds-dark-theme] .smx-btn-primary,
+html[data-ds-theme-source="dark"] .smx-btn-primary { color: #fff; }
 .smx-rail-item { display: contents; }
 .smx-rail-halo {
   position: fixed; z-index: 950; pointer-events: none;

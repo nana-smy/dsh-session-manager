@@ -972,6 +972,11 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
   // removal. The child starts as a fresh branch, so drop the whole queue rather
   // than reconstruct splice pairs; committed turns are unaffected.
   kept = kept.filter((event) => event?.type !== 'agent/inbox/spliced')
+  // Delivery-accepted markers point back at earlier sequence numbers via
+  // `throughSeq`; renumbering the surviving events would leave those pointers
+  // dangling and DSH rejects the whole log on reload. The markers are runtime
+  // bookkeeping, not conversation data, so drop them together with their range.
+  kept = kept.filter((event) => !(typeof event?.type === 'string' && event.type.startsWith('session-log-deepseek/')))
   // The title event lives inside the turn that produced it. When that turn is
   // deleted the log would lose its only title, and DSH falls back to
   //「未命名」after the projection cache is dropped. Carry the title text over

@@ -302,3 +302,23 @@ test('the HTTP surface answers list and rejects unknown routes', async () => {
   assert.equal(badDelete.status, 200)
   assert.equal(badDelete.body.results.length, 0)
 })
+
+test('deleting turns drops delivery markers instead of leaving dangling throughSeq', async () => {
+  const deliveryEvents = [
+    { seq: 0, time: 1765000001000, type: 'turn/start', data: { turn: 0 } },
+    { seq: 1, time: 1765000002000, type: 'user/message', data: { turn: 0, content: [{ type: 'text', text: '保留的问题' }] } },
+    { seq: 2, time: 1765000002500, type: 'session-log-deepseek/delivery-accepted', data: { sessionId: 'session-delivery-0001', sessionFormatVersion: 4, throughSeq: 1 } },
+    { seq: 3, time: 1765000003000, type: 'assistant/message', data: { turn: 0, content: [{ type: 'text', text: '保留的回答' }] } },
+    { seq: 4, time: 1765000004000, type: 'turn/end', data: { turn: 0 } },
+    { seq: 5, time: 1765000005000, type: 'turn/start', data: { turn: 1 } },
+    { seq: 6, time: 1765000006000, type: 'user/message', data: { turn: 1, content: [{ type: 'text', text: '删掉的问题' }] } },
+    { seq: 7, time: 1765000007000, type: 'session-log-deepseek/delivery-accepted', data: { sessionId: 'session-delivery-0001', sessionFormatVersion: 4, throughSeq: 6 } },
+    { seq: 8, time: 1765000008000, type: 'assistant/message', data: { turn: 1, content: [{ type: 'text', text: '删掉的回答' }] } },
+    { seq: 9, time: 1765000009000, type: 'turn/end', data: { turn: 1 } },
+  ]
+  await writeSession({ id: 'session-delivery-0001', eventList: deliveryEvents })
+  await manager.__test__.deleteMessages({}, 'session-delivery-0001', [1])
+  const log = await manager.__test__.readSessionLog('session-delivery-0001')
+  assert.equal(log.events.some((event) => String(event.type).startsWith('session-log-deepseek/')), false)
+  assert.deepEqual(log.events.map((event) => event.seq), log.events.map((_, index) => index))
+})
