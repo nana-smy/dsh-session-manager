@@ -118,7 +118,7 @@ dsh plugin --profile web add /path/to/dsh-session-manager
 
 ## HTTP 接口
 
-宿主端注册在 `ctx.webServer`（前缀 `/__dsh-session-manager`），只接受同源请求：
+宿主端注册在 `ctx.webServer`（前缀 `/__dsh-session-manager`）。直连 loopback 时按 Host + Fetch Metadata + `x-dsh-session-manager` 三层校验；局域网地址或反向代理请求改由 DSH 自己的 `connection.requestRejection(req)` 鉴权，复用 `--host` / `--trusted-host` 与登录 Cookie。判断“是否本机”看真实 socket 地址，不信任可伪造的 `Host` 头——否则局域网客户端发一个 `Host: 127.0.0.1` 就能绕过登录。反代请保留 `Host`、把代理地址加入 `--trusted-host`，并从代理入口完成一次 DSH 登录：
 
 ```text
 GET  /list                     会话行（标题、工作区、时间、大小、归档/置顶/进行中）
@@ -142,6 +142,7 @@ POST /messages/export {sessionId, turns}   导出 Markdown
 - 宿主端 Node 需要带 zstd（Node ≥ 22.15）。不支持的运行环境里会话管理仍可用，消息视图会明确报「当前 Node 运行时不支持 zstd」。
 - 行菜单走 `contextMenus` 服务（`inject: ['slots','contextMenus']`）。0.1.4 及以前只声明了 `slots`，`ctx.contextMenus` 取不到、菜单项静默没注册，表现就是「装了没功能」；0.1.5 已修。
 - 会话正在跑时不建议重写消息：插件会先停掉该会话再改，改完下次打开就是新内容。
+- 局域网直连：`dsh web --host <局域网 IP>`；插件会自动走 DSH 登录 Cookie，未登录返回 401。反向代理：额外加 `--trusted-host <代理域名或 host:port>`，并保留原始 `Host`、携带 `X-Forwarded-*` 头。
 
 ## 实测验证
 
@@ -150,6 +151,7 @@ POST /messages/export {sessionId, turns}   导出 Markdown
 - 宿主端加载成功，`GET /__dsh-session-manager/list` 返回 `{"ok":true,"rows":[],"trashCount":0}`；
 - 客户端包出现在启动清单里（`dsh-session-manager/client.js`），浏览器加载 200、无 console 报错；
 - **设置 → 会话管理** 面板正常渲染，见 `docs/verified-settings-panel.png`；
+- 0.1.30 发布前真实回归补三处发布阻断问题。第一，fork 会话的继承切割改为取最后一个 `data.inherited === true` 的 `session/end-seed`，不再被父会话普通 `{}` 标记误导；删除继承轮后标题保留、继续发送正常。第二，删除 fork 后新增的 live 轮会同时带走 `request/header`，而 Agent 的 `requestHeaderLogged` 仍是 true，下一轮 `requestProposal(undefined)` 直接报 `Cannot read properties of undefined (reading 'adapterDefaults')`；现在重绑时同步重置 Session 的 header/context/toolHistory fold 缓存，并按新日志重新设置该标志。真实页面删 live 轮后立即发送已通过。第三，局域网/反代请求原先用 `Host` 判断是否本机，远端伪造 `Host: 127.0.0.1` 可绕过登录拿到会话列表；现在用真实 socket 地址判定，并且 `connection` 服务改为每个请求惰性获取（它在插件 apply 之后才挂载，缓存 undefined 会让所有远程请求 403）。真实 `--host 9.96.116.11` + Nginx 反代验证：局域网带 Cookie 200、伪造 Host 无 Cookie 401、反代带 Cookie 200、无 Cookie 401。
 - 0.1.29 发布包瘦身：不再把 4MB 的历史验证截图塞进 npm 包，README 中的截图改为指向 GitHub 原图，安装包只剩运行代码、语言包和图标。
 - 0.1.28 收尾发布前回归，修复三类隐蔽问题。第一，Host 校验原先用 `127.` 字符串前缀，`127.attacker.example` 这类解析到本机的域名可以绕过；现在只接受完整的点分四段 loopback 地址，`127.attacker.example` 与 `127.0.0.1.attacker.example` 都返回 403。所有变更请求还额外要求 `x-dsh-session-manager: 1` 自定义头，跨站表单无法携带，形成 Host、Fetch Metadata、自定义头三层防护。第二，删除后的轮次重编号原本递归改写所有名为 `turn` 的字段，会篡改工具返回 JSON 里恰好同名的普通数据；现在只改事件顶层结构字段，`tool/result.meta` 等不透明载荷保持原样。第三，删除/撤销后写回的标题投影补齐了侧栏排序用的 `sessionListMetadata.lastPromptAt`，游标从“事件数量”改为“末事件 seq”，避免缓存越过日志尾部；种子会话还会按 `session/end-seed` 的新位置重算继承切割。真实页面验证：UI 删除首轮后标题仍在、侧栏时间不倒退；`127.attacker.example` 与缺少自定义头的 POST 均 403。
 - 0.1.27 修复两个发布级问题：一是插件的 HTTP 路由只检查 `Sec-Fetch-Site`，没有校验 `Host`，`Host: evil.example` 仍能读取列表甚至删除消息，存在 DNS rebinding 风险；现在只接受 loopback、`localhost`、`::1` 或 DSH 实际绑定地址，其他 Host 返回「拒绝非本机 Host 请求」。二是删除消息会同时清掉标题投影缓存，导致会话在侧栏从真实标题变成工作区名「demo」，直到下一轮才恢复；现在重写后写回一个仅含标题的最小投影，删除首轮立即仍显示原标题，页面也能正常加载和继续发送。
@@ -178,7 +180,7 @@ POST /messages/export {sessionId, turns}   导出 Markdown
 
 ```bash
 npm install        # 只为测试装 react / react-dom
-npm test           # 14 项：宿主 11 + 客户端渲染 1 + jsdom 交互 2
+npm test           # 26 项：宿主路由/重写/恢复/客户端渲染与交互
 ```
 
 - `index.js` — 宿主端：会话索引、回收站、消息折叠/重写、HTTP 路由
