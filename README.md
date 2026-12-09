@@ -150,6 +150,7 @@ POST /messages/export {sessionId, turns}   导出 Markdown
 - 宿主端加载成功，`GET /__dsh-session-manager/list` 返回 `{"ok":true,"rows":[],"trashCount":0}`；
 - 客户端包出现在启动清单里（`dsh-session-manager/client.js`），浏览器加载 200、无 console 报错；
 - **设置 → 会话管理** 面板正常渲染，见 `docs/verified-settings-panel.png`；
+- 0.1.25 增加生成中保护：会话正在流式生成回复时，拒绝消息删除与撤销，避免重写日志和正在进行的请求抢占同一份会话状态。真实页面用慢速 Mock 验证：生成中点删除返回「当前会话正在生成回复」；生成结束后普通删除、继续发送均正常。
 - 0.1.24 加固消息删除备份：时间戳改为毫秒级，避免同一秒两次删除互相覆盖备份；撤销成功或超时后同时清理 `.undo.json`；撤销恢复路径也清空 Session 的派生消息缓存，避免撤销后下一次请求仍读旧 transcript。
 - 0.1.23 修复「`/compact` 后删除首轮 → 同进程继续发送」时模型请求仍带已删内容、且缺少刚发消息的问题。根因是 Session 的 `deriveMessages()` 有派生消息缓存，只看 `contentGeneration`；重写日志并重绑 SurfaceManager 时 generation 可能不变，请求继续用删除前的 transcript。现在重写后同时清空 `derived` / `derivedNodes` / `derivedGeneration`，并保留 0.1.22 的投影与 Agent 轮次同步。真实页面验证：PING16 发送 A/B → `/compact` → 删除首轮 A → 发送 C，模型请求只剩 B 和 C，助手正确回复 C，不再回显 B。
 - 0.1.22 修复删除后 `/compact` 的深层状态残留：删除只重绑了 Session 事件数组，TokenMeter 的 fold、Agent 的 turnBoundary 投影和 ReactLoopAgent 的 `lastTurn` 仍停在删除前，导致压缩后 `turn/start` 从 2 跳到 4，宿主重启报 `turn/start does not open the expected turn`；页面底部也残留「3 轮 3 步」。现在重写后清空该 Session 的全部投影缓存，并按重编号后的日志同步 Agent 的轮次计数器。真实页面验证：删中间轮 → `/compact` → 继续发送 → 宿主重启，历史正常加载，日志轮次连续为 1/2/3。另修复撤销会整份回滚备份、把删除后新发送的消息一起丢掉的问题：删除时记录 postSeq，若之后已有新事件则拒绝撤销并提示「删除后已有新消息」，不再静默丢数据。
