@@ -175,16 +175,16 @@ test('deleting only the assistant side keeps the user bubble and turn', async ()
   assert.deepEqual(log.events.map((event) => event.seq), log.events.map((_, index) => index))
 })
 
-test('deleting only the user side keeps the assistant answer', async () => {
+test('deleting only the user side removes the whole turn', async () => {
   await writeSession()
   const result = await manager.__test__.deleteMessages({}, SESSION_ID, [], [{ turn: 0, role: 'user' }])
-  assert.deepEqual(result.removedTurns, [])
-  assert.equal(result.remainingTurns, 2)
+  assert.deepEqual(result.removedTurns, [0])
+  assert.equal(result.remainingTurns, 1)
 
   const log = await manager.__test__.readSessionLog(SESSION_ID)
   const turns = manager.__test__.foldTurns(log.events)
-  assert.equal(turns.get(0).user.join(''), '')
-  assert.equal(turns.get(0).assistant.join(''), '第一轮的回答')
+  assert.equal(turns.size, 1)
+  assert.equal([...turns.values()][0].user.join(''), '第二轮的问题')
 })
 
 test('selecting both sides removes the whole turn', async () => {
@@ -341,8 +341,10 @@ test('deleting a compacted message invalidates that summary; undo restores it', 
   const id = 'session-compaction-0001'
   const compacted = [
     ...events,
-    { seq: 10, time: 1765000011000, type: 'compaction/summary', data: { compactionId: 'c1', shadowedSeqs: [1, 2], shadowedRange: { start: 1, end: 2 }, summary: [{ type: 'text', text: '摘要里包含第一轮内容' }] } },
+    { seq: 10, time: 1765000011000, type: 'compaction/summary', data: { compactionId: 'c1', sourceCommandId: 'cmd-1', shadowedSeqs: [1, 2], shadowedRange: { start: 1, end: 2 }, summary: [{ type: 'text', text: '摘要里包含第一轮内容' }] } },
     { seq: 11, time: 1765000012000, type: 'user/message', sourceEventSeqs: [1, 2], surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 }, data: { id: 'summary-message', content: [{ type: 'text', text: '摘要里包含第一轮内容' }] } },
+    { seq: 12, time: 1765000013000, type: 'command/run', data: { commandId: 'cmd-1', name: 'compact', args: '' } },
+    { seq: 13, time: 1765000014000, type: 'command/done', data: { commandId: 'cmd-1', kind: 'success', text: 'Compacted', sourceEventSeq: 10 } },
   ]
   await writeSession({ id, eventList: compacted })
   const removed = await manager.__test__.deleteMessages({ emit() {} }, id, [0])
@@ -350,6 +352,8 @@ test('deleting a compacted message invalidates that summary; undo restores it', 
   assert.ok(!after.events.some((event) => event.type === 'compaction/summary'))
   assert.ok(!after.events.some((event) => event.surfaceOp?.op === 'replace'))
   assert.ok(!JSON.stringify(after.events).includes('摘要里包含第一轮内容'))
+  assert.ok(!after.events.some((event) => event.type === 'command/run' || event.type === 'command/done'))
+  assert.ok(!after.events.some((event) => event.data?.sourceEventSeq !== undefined))
   await manager.__test__.restoreMessages({ emit() {} }, id, removed.backup)
   const undone = await manager.__test__.readSessionLog(id)
   assert.ok(undone.events.some((event) => event.type === 'compaction/summary'))
