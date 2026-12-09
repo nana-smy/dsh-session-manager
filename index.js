@@ -99,6 +99,20 @@ const BACKUP_NAME = /^[A-Za-z0-9_-]+\.\d{14,17}\.jsonl(\.zstd)?$/
  * Rejecting the second operation is safer than remapping its now-stale turn
  * index against the first operation's result.
  */
+/** Host header must name this listener, not an attacker domain (DNS rebinding). */
+function hostAllowed(hostHeader, bindHost) {
+  if (typeof hostHeader !== 'string' || hostHeader.trim() === '') return false
+  let hostname
+  try {
+    hostname = new URL(`http://${hostHeader}`).hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  } catch {
+    return false
+  }
+  if (hostname === 'localhost' || hostname === '::1' || /^127\./.test(hostname)) return true
+  const bind = String(bindHost ?? '').split('%')[0].replace(/^\[|\]$/g, '').toLowerCase()
+  return bind !== '' && hostname === bind
+}
+
 const SESSION_MUTATIONS = new Map()
 async function withSessionMutation(sessionId, task) {
   if (SESSION_MUTATIONS.has(sessionId)) {
@@ -385,6 +399,35 @@ async function readProjection(sessionId) {
     }
   }
   return undefined
+}
+
+/**
+ * DSH's list/title projection cache is deleted together with the rewritten
+ * session. Missing cells fold lazily from events for a live session, but the
+ * cached list reader then has no title and falls back to the workspace name
+ * ("demo") until another turn regenerates it. Keep a minimal title-only record
+ * so deleting a message does not visibly rename the conversation.
+ */
+async function writeTitleProjection(sessionId, title, seq, header) {
+  if (typeof title !== 'string' || title.trim() === '') return
+  const identity = {
+    formatVersion: Number.isSafeInteger(header?.version) ? header.version : 4,
+    createdAt: Number.isSafeInteger(header?.createdAt) ? header.createdAt : 0,
+    cwd: typeof header?.cwd === 'string' ? header.cwd : '',
+    isSeeded: header?.isSeeded === true,
+    inheritedEventCount: 0,
+  }
+  const record = {
+    version: 7,
+    record: {
+      identity,
+      rows: { title: { ver: 1, seq: Number.isSafeInteger(seq) ? seq : 0, val: title.trim() } },
+    },
+  }
+  await fsp.mkdir(projCacheDir(), { recursive: true }).catch(() => undefined)
+  await fsp
+    .writeFile(path.join(projCacheDir(), `${sessionId}.json`), JSON.stringify(record), 'utf8')
+    .catch(() => undefined)
 }
 
 async function removeProjection(sessionId) {
@@ -1341,6 +1384,7 @@ async function deleteMessagesLocked(ctx, sessionId, selected, selectedParts) {
   }
   await fsp.rename(tempPath, liveLog.log)
   await removeProjection(sessionId)
+  await writeTitleProjection(sessionId, titleEvent?.data?.title, finalEvents.length, liveLog.header)
   if (rebuiltLive !== null && liveSession !== undefined) {
     liveSession.log = rebuiltLive.log
     liveSession.surfaceManager = rebuiltLive.surfaceManager
@@ -1476,6 +1520,12 @@ async function restoreMessagesLocked(ctx, sessionId, backup) {
   if (lines.length !== finalEvents.length + 1) throw new Error('恢复校验失败，原日志未改动')
   await fsp.rename(tempPath, target)
   await removeProjection(sessionId)
+  await writeTitleProjection(
+    sessionId,
+    [...backupEvents].reverse().find((event) => event?.type === 'session/title' && typeof event?.data?.title === 'string' && event.data.title.trim() !== '')?.data?.title,
+    finalEvents.length,
+    live.header,
+  )
   if (rebuiltLive !== null && liveSession !== undefined) {
     liveSession.log = rebuiltLive.log
     liveSession.surfaceManager = rebuiltLive.surfaceManager
@@ -1701,6 +1751,14 @@ export function apply(ctx) {
             if (site && site !== 'same-origin' && site !== 'none') {
               res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' })
               res.end(JSON.stringify({ ok: false, message: '拒绝跨站请求' }))
+              return
+            }
+            // A browser cannot forge Host. Rejecting foreign Hosts closes the
+            // DNS-rebinding path that makes this local API reachable from an
+            // attacker-controlled origin with `sec-fetch-site: same-origin`.
+            if (!hostAllowed(req.headers.host, webServer.host)) {
+              res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' })
+              res.end(JSON.stringify({ ok: false, message: '拒绝非本机 Host 请求' }))
               return
             }
             const response = await handleRoute(ctx, toRequest(req))
