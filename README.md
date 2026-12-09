@@ -150,6 +150,7 @@ POST /messages/export {sessionId, turns}   导出 Markdown
 - 宿主端加载成功，`GET /__dsh-session-manager/list` 返回 `{"ok":true,"rows":[],"trashCount":0}`；
 - 客户端包出现在启动清单里（`dsh-session-manager/client.js`），浏览器加载 200、无 console 报错；
 - **设置 → 会话管理** 面板正常渲染，见 `docs/verified-settings-panel.png`；
+- 0.1.26 增加会话级互斥：同一会话的删除/撤销同时只允许一个执行，第二个请求返回「同一会话正在执行另一个删除或撤销操作，请稍后再试」。此前两个并发删除会同时读旧日志，一个成功、另一个报 `Cannot read properties of null (reading 'close')`；更危险的是按旧轮次索引提交第二个请求会误删别的轮。真实页面同时发两个删除验证：一个成功、一个被明确拒绝，最终只剩 A/C/D，轮次 1/2/3 正常。
 - 0.1.25 增加生成中保护：会话正在流式生成回复时，拒绝消息删除与撤销，避免重写日志和正在进行的请求抢占同一份会话状态。真实页面用慢速 Mock 验证：生成中点删除返回「当前会话正在生成回复」；生成结束后普通删除、继续发送均正常。
 - 0.1.24 加固消息删除备份：时间戳改为毫秒级，避免同一秒两次删除互相覆盖备份；撤销成功或超时后同时清理 `.undo.json`；撤销恢复路径也清空 Session 的派生消息缓存，避免撤销后下一次请求仍读旧 transcript。
 - 0.1.23 修复「`/compact` 后删除首轮 → 同进程继续发送」时模型请求仍带已删内容、且缺少刚发消息的问题。根因是 Session 的 `deriveMessages()` 有派生消息缓存，只看 `contentGeneration`；重写日志并重绑 SurfaceManager 时 generation 可能不变，请求继续用删除前的 transcript。现在重写后同时清空 `derived` / `derivedNodes` / `derivedGeneration`，并保留 0.1.22 的投影与 Agent 轮次同步。真实页面验证：PING16 发送 A/B → `/compact` → 删除首轮 A → 发送 C，模型请求只剩 B 和 C，助手正确回复 C，不再回显 B。
