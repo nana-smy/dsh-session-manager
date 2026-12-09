@@ -554,7 +554,83 @@ window.__ModuleLoader__.load({
     }
 
     const UNDO_WINDOW_MS = 5 * 60 * 1000
+    const UNDO_STORAGE_KEY = 'dsh-session-manager:undo'
     let inlineUndoNode = null
+
+    function savePersistedUndo(entry) {
+      try { localStorage.setItem(UNDO_STORAGE_KEY, JSON.stringify(entry)) } catch {}
+    }
+
+    function loadPersistedUndo() {
+      try {
+        const raw = localStorage.getItem(UNDO_STORAGE_KEY)
+        if (!raw) return null
+        const entry = JSON.parse(raw)
+        if (!entry || !entry.sessionId || !entry.backup || !Number.isFinite(entry.expiresAt)) {
+          localStorage.removeItem(UNDO_STORAGE_KEY)
+          return null
+        }
+        if (Date.now() >= entry.expiresAt) {
+          localStorage.removeItem(UNDO_STORAGE_KEY)
+          return null
+        }
+        return entry
+      } catch { return null }
+    }
+
+    function clearPersistedUndo() {
+      try { localStorage.removeItem(UNDO_STORAGE_KEY) } catch {}
+    }
+
+    /** Rebuild the undo toast after the post-delete page reload. */
+    function resumePersistedUndo() {
+      if (typeof document === 'undefined') return
+      const entry = loadPersistedUndo()
+      if (!entry) return
+      const node = document.createElement('div')
+      node.className = 'smx-toast smx-inline-toast'
+      node.setAttribute('role', 'status')
+      const body = document.createElement('span')
+      body.className = 'smx-toast-text'
+      body.textContent = entry.message || '已删除消息'
+      const action = document.createElement('button')
+      action.type = 'button'
+      action.className = 'smx-toast-action'
+      action.textContent = '撤销'
+      const closeButton = document.createElement('button')
+      closeButton.type = 'button'
+      closeButton.className = 'smx-toast-close'
+      closeButton.setAttribute('aria-label', '关闭')
+      closeButton.textContent = '×'
+      let closed = false
+      const close = () => {
+        if (closed) return
+        closed = true
+        node.remove()
+      }
+      action.addEventListener('click', async () => {
+        action.disabled = true
+        try {
+          await api('messages/restore', { sessionId: entry.sessionId, backup: entry.backup })
+          clearPersistedUndo()
+          body.textContent = '已撤销删除'
+          setTimeout(() => location.reload(), 500)
+        } catch (exception) {
+          body.textContent = String(exception.message || exception)
+          action.disabled = false
+        }
+      })
+      closeButton.addEventListener('click', close)
+      node.appendChild(body)
+      node.appendChild(action)
+      node.appendChild(closeButton)
+      node.title = '删除后 5 分钟内可撤销'
+      document.body.appendChild(node)
+      setTimeout(() => {
+        clearPersistedUndo()
+        close()
+      }, Math.max(0, entry.expiresAt - Date.now()))
+    }
     function showUndoToast(text, label, run, done) {
       if (typeof document === 'undefined') return
       if (inlineUndoNode !== null) inlineUndoNode.remove()
@@ -728,12 +804,20 @@ window.__ModuleLoader__.load({
                     const data = await deleteMessages(sessionId, parts)
                     const message = translate('已删除 {n} 条消息').replace('{n}', String(parts.length))
                     if (data && data.backup) {
-                      // Keep the undo affordance alive after the inline bar
-                      // unmounts: it lives at body level, not inside the bar's
-                      // React tree.
+                      // Persist the backup pointer before reloading: the host
+                      // session/agent entry for this id was disposed so a fresh
+                      // page must reopen it from the rewritten log.
+                      savePersistedUndo({
+                        sessionId,
+                        backup: data.backup,
+                        message,
+                        expiresAt: Date.now() + UNDO_WINDOW_MS,
+                      })
                       showUndoToast(message, translate('撤销'), async () => {
                         await restoreMessages(sessionId, data.backup)
+                        clearPersistedUndo()
                       }, translate('已撤销删除'))
+                      setTimeout(() => location.reload(), 900)
                     } else {
                       say(message)
                     }
@@ -1961,6 +2045,11 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
 
 `
 
+    if (typeof document !== 'undefined') {
+      const kick = () => setTimeout(resumePersistedUndo, 1200)
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', kick, { once: true })
+      else kick()
+    }
     return {
       // Hard dep is the slot registry only; the locale service is soft so the
       // panel still mounts in a profile that does not ship translations.
