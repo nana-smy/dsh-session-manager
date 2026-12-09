@@ -99,15 +99,68 @@ const BACKUP_NAME = /^[A-Za-z0-9_-]+\.\d{14,17}\.jsonl(\.zstd)?$/
  * Rejecting the second operation is safer than remapping its now-stale turn
  * index against the first operation's result.
  */
-/** Host header must name this listener, not an attacker domain (DNS rebinding). */
-function hostAllowed(hostHeader, bindHost) {
-  if (typeof hostHeader !== 'string' || hostHeader.trim() === '') return false
+/** Parse a bare Host authority strictly. URL's userinfo parsing (`a@127.0.0.1`) must not smuggle a hostname. */
+function hostnameFromHeader(hostHeader) {
+  if (typeof hostHeader !== 'string') return undefined
+  const value = hostHeader.trim()
+  if (value === '' || /[\s/\\@]/.test(value)) return undefined
   let hostname
-  try {
-    hostname = new URL(`http://${hostHeader}`).hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  } catch {
-    return false
+  let port
+  if (value.startsWith('[')) {
+    const match = /^\[([0-9A-Fa-f:.%]+)\](?::(\d{1,5}))?$/.exec(value)
+    if (match === null) return undefined
+    hostname = match[1]
+    port = match[2]
+  } else {
+    const match = /^([A-Za-z0-9._-]+)(?::(\d{1,5}))?$/.exec(value)
+    if (match === null) return undefined
+    hostname = match[1]
+    port = match[2]
   }
+  if (port !== undefined && (Number(port) < 1 || Number(port) > 65535)) return undefined
+  const zoneAt = hostname.indexOf('%')
+  return (zoneAt === -1 ? hostname : hostname.slice(0, zoneAt)).toLowerCase()
+}
+
+/** True for a local browser authority: 127/8, localhost, or ::1. */
+function isLoopbackAuthority(hostHeader) {
+  const hostname = hostnameFromHeader(hostHeader)
+  if (hostname === 'localhost' || hostname === '::1') return true
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname ?? '')
+  if (ipv4 === null) return false
+  const octets = ipv4.slice(1).map(Number)
+  return octets.every((value) => value <= 255) && octets[0] === 127
+}
+
+/** True only for a socket address that is actually loopback. A forged Host
+ * header does not make a remote LAN client local. IPv4-mapped IPv6 peer
+ * addresses (`::ffff:127.0.0.1`) are unwrapped first. */
+function isLoopbackSocket(address) {
+  if (typeof address !== 'string') return false
+  let value = address.trim().toLowerCase()
+  if (value.startsWith('::ffff:')) value = value.slice('::ffff:'.length)
+  if (value === '::1' || value === 'localhost') return true
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(value)
+  if (ipv4 === null) return false
+  const octets = ipv4.slice(1).map(Number)
+  return octets.every((part) => part <= 255) && octets[0] === 127
+}
+
+/**
+ * A reverse proxy may terminate TLS and forward to this process over loopback.
+ * In that case the socket is local but the caller is not, so the plugin must
+ * ask DSH's own Connection service to verify its Host fence and signed session
+ * cookie. This covers LAN bind addresses and proxy domains without duplicating
+ * DSH's `trustedHosts` list here.
+ */
+function forwardedRequest(headers) {
+  return ['forwarded', 'x-forwarded-host', 'x-forwarded-for', 'x-forwarded-proto', 'x-real-ip']
+    .some((name) => headers?.[name] !== undefined)
+}
+
+function hostAllowed(hostHeader, bindHost) {
+  const hostname = hostnameFromHeader(hostHeader)
+  if (hostname === undefined) return false
   if (hostname === 'localhost' || hostname === '::1') return true
   // Match a whole dotted-quad loopback address, not a string prefix: a domain
   // like `127.attacker.example` must not pass just because it starts with 127.
@@ -424,13 +477,17 @@ function isHumanUserEvent(event) {
 }
 
 function inheritedCut(events, fallback = 0, isSeeded = false) {
-  // Normal sessions also carry a `session/end-seed` marker, but it is not their
-  // inherited prefix length. Only a forked session's identity owns a non-zero
-  // cut; deleting an inherited turn moves that marker left, so prefer the
-  // marker position there and keep ordinary sessions at zero.
+  // Normal sessions also carry an untagged `session/end-seed` marker, and a
+  // fork's copied parent prefix can contain one or more of those. Only the
+  // LAST marker tagged `inherited: true` is the fork's cut; DSH validates that
+  // the inherited count names the final inherited marker. Taking the first
+  // marker would lock onto an ancestor's ordinary resume marker instead.
   if (isSeeded !== true) return 0
-  const index = events.findIndex((event) => event?.type === 'session/end-seed')
-  if (index >= 0) return index
+  let cut = -1
+  for (const [index, event] of events.entries()) {
+    if (event?.type === 'session/end-seed' && event?.data?.inherited === true) cut = index
+  }
+  if (cut >= 0) return cut
   return Number.isSafeInteger(fallback) && fallback >= 0 ? fallback : 0
 }
 
@@ -1192,6 +1249,15 @@ async function deleteMessagesLocked(ctx, sessionId, selected, selectedParts) {
   let keptMessages = 0
   const deletedSeqs = new Set()
   for (const event of liveLog.events) {
+    // Seed boundaries are lifecycle markers, not turn content. `foldTurns`
+    // attaches unnumbered events to the surrounding turn, so deleting that
+    // turn would otherwise drop the marker. A fork's tagged marker must
+    // survive even when its boundary turn is deleted, or the inherited cut
+    // moves to the wrong place.
+    if (event?.type === 'session/end-seed') {
+      kept.push(event)
+      continue
+    }
     const explicit = turnIndexOf(event)
     let index = explicit
     if (index === undefined) {
@@ -1364,13 +1430,16 @@ async function deleteMessagesLocked(ctx, sessionId, selected, selectedParts) {
     return copy
   }))
   // Rebuild a Session over the renumbered events so a live agent can be
-  // rebound without a host restart. The constructor appends the normal
-  // session/end-seed marker; include it in the file so the next append's seq
-  // still matches the persisted log length.
+  // rebound without a host restart. A seeded (forked) Session requires its
+  // inherited marker index; passing undefined throws and silently leaves the
+  // live Session bound to the pre-delete log. The constructor appends the
+  // normal end-seed marker for ordinary sessions, so include that marker in
+  // the file and keep the next append's seq aligned.
+  const rebuiltCut = inheritedCut(renumbered, liveSession?.inheritedEventCount, liveLog.header?.isSeeded)
   let rebuiltLive = null
   if (liveSession !== undefined && liveAgent !== undefined && typeof liveSession.constructor?.create === 'function') {
     try {
-      rebuiltLive = liveSession.constructor.create(sessionId, renumbered.map((event) => ({ ...event })), liveSession.header, undefined, liveSession.surfaceManager?.projections ?? [])
+      rebuiltLive = liveSession.constructor.create(sessionId, renumbered.map((event) => ({ ...event })), liveSession.header, rebuiltCut, liveSession.surfaceManager?.projections ?? [])
     } catch { rebuiltLive = null }
   }
   const finalEvents = rebuiltLive === null ? renumbered : rebuiltLive.log
@@ -1418,6 +1487,21 @@ async function deleteMessagesLocked(ctx, sessionId, selected, selectedParts) {
     liveSession.derived = []
     liveSession.derivedNodes = 0
     liveSession.derivedGeneration = -1
+    // Session caches fold snapshots by log length. Reusing the old Session
+    // object after assigning a shorter log can leave headerFoldSeq beyond the
+    // new end, so requestHeader() keeps returning a header whose events were
+    // deleted (or undefined). Rebuild them from the fresh Session.
+    for (const key of ['headerFold', 'headerFoldSeq', 'contextFold', 'contextFoldSeq', 'toolHistoryProjection', 'toolHistorySeq']) {
+      liveSession[key] = rebuiltLive[key]
+    }
+    // The loop remembers whether it has logged a header. If the header event
+    // was inside the deleted range, that flag stays true while requestHeader()
+    // returns undefined; the next turn then calls requestProposal(undefined)
+    // and fails with "Cannot read properties of undefined (reading
+    // 'adapterDefaults')". An agent that had no baseline header is exactly a
+    // freshly reopened one, so clear the flag and let the next request log an
+    // initial header. If a baseline survived, keep the existing path.
+    try { liveAgent.requestHeaderLogged = liveSession.requestHeader() !== undefined } catch { liveAgent.requestHeaderLogged = false }
     clearSessionProjectionCaches(ctx, liveSession)
     syncAgentTurnCounter(liveAgent, finalEvents)
     rebuildAgentContextViews(liveAgent, liveSession)
@@ -1503,10 +1587,12 @@ async function restoreMessagesLocked(ctx, sessionId, backup) {
 
   // Rebuild over the backup events so the file and the live Session agree on
   // the appended end-seed marker; otherwise the next send starts one seq ahead.
+  // Seeded (forked) sessions also require the inherited marker index.
+  const rebuiltCut = inheritedCut(backupEvents, liveSession?.inheritedEventCount, live.header?.isSeeded)
   let rebuiltLive = null
   if (liveSession !== undefined && liveAgent !== undefined && typeof liveSession.constructor?.create === 'function') {
     try {
-      rebuiltLive = liveSession.constructor.create(sessionId, backupEvents.map((event) => ({ ...event })), liveSession.header, undefined, liveSession.surfaceManager?.projections ?? [])
+      rebuiltLive = liveSession.constructor.create(sessionId, backupEvents.map((event) => ({ ...event })), liveSession.header, rebuiltCut, liveSession.surfaceManager?.projections ?? [])
     } catch { rebuiltLive = null }
   }
   const finalEvents = rebuiltLive === null ? backupEvents : rebuiltLive.log
@@ -1558,6 +1644,21 @@ async function restoreMessagesLocked(ctx, sessionId, backup) {
     liveSession.derived = []
     liveSession.derivedNodes = 0
     liveSession.derivedGeneration = -1
+    // Session caches fold snapshots by log length. Reusing the old Session
+    // object after assigning a shorter log can leave headerFoldSeq beyond the
+    // new end, so requestHeader() keeps returning a header whose events were
+    // deleted (or undefined). Rebuild them from the fresh Session.
+    for (const key of ['headerFold', 'headerFoldSeq', 'contextFold', 'contextFoldSeq', 'toolHistoryProjection', 'toolHistorySeq']) {
+      liveSession[key] = rebuiltLive[key]
+    }
+    // The loop remembers whether it has logged a header. If the header event
+    // was inside the deleted range, that flag stays true while requestHeader()
+    // returns undefined; the next turn then calls requestProposal(undefined)
+    // and fails with "Cannot read properties of undefined (reading
+    // 'adapterDefaults')". An agent that had no baseline header is exactly a
+    // freshly reopened one, so clear the flag and let the next request log an
+    // initial header. If a baseline survived, keep the existing path.
+    try { liveAgent.requestHeaderLogged = liveSession.requestHeader() !== undefined } catch { liveAgent.requestHeaderLogged = false }
     clearSessionProjectionCaches(ctx, liveSession)
     syncAgentTurnCounter(liveAgent, finalEvents)
     rebuildAgentContextViews(liveAgent, liveSession)
@@ -1749,6 +1850,10 @@ async function handleRoute(ctx, request) {
 
 export function apply(ctx) {
   const webServer = service(ctx, 'webServer')
+  // `connection` is mounted after this plugin during DSH boot. Resolve it per
+  // request instead of caching an undefined value at apply time; otherwise LAN
+  // and reverse-proxy requests always fall into the fail-closed 403 branch.
+  const connectionOf = () => service(ctx, 'connection')
   const register = (callback) => {
     if (typeof ctx.effect === 'function') {
       try {
@@ -1774,13 +1879,40 @@ export function apply(ctx) {
               res.end(JSON.stringify({ ok: false, message: '拒绝跨站请求' }))
               return
             }
-            // A browser cannot forge Host. Rejecting foreign Hosts closes the
-            // DNS-rebinding path that makes this local API reachable from an
-            // attacker-controlled origin with `sec-fetch-site: same-origin`.
-            if (!hostAllowed(req.headers.host, webServer.host)) {
-              res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' })
-              res.end(JSON.stringify({ ok: false, message: '拒绝非本机 Host 请求' }))
-              return
+            // Locality is decided by the real peer socket, never by the Host
+            // header alone: a LAN client can send `Host: 127.0.0.1` and would
+            // otherwise skip DSH's cookie check entirely. Only a loopback
+            // socket with a loopback Host and no proxy headers is a direct
+            // local browser. A loopback socket carrying forwarding headers can
+            // still be a reverse proxy, so it goes through DSH admission too.
+            // LAN bind addresses and proxy domains likewise use DSH's
+            // trustedHosts + signed-cookie check; the plugin must not grant
+            // remote access on its own.
+            if (isLoopbackSocket(req.socket?.remoteAddress) && isLoopbackAuthority(req.headers.host) && !forwardedRequest(req.headers)) {
+              if (!hostAllowed(req.headers.host, webServer.host)) {
+                res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' })
+                res.end(JSON.stringify({ ok: false, message: '拒绝非本机 Host 请求' }))
+                return
+              }
+            } else {
+              let rejection
+              try {
+                const connection = connectionOf()
+                rejection = typeof connection?.requestRejection === 'function'
+                  ? connection.requestRejection(req)
+                  : 403
+              } catch {
+                rejection = 403
+              }
+              if (rejection !== undefined) {
+                const status = rejection === 401 ? 401 : 403
+                res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
+                res.end(JSON.stringify({
+                  ok: false,
+                  message: status === 401 ? '请先登录 DSH Web' : '拒绝非可信 Host 或跨站请求',
+                }))
+                return
+              }
             }
             // A custom header cannot be attached by a cross-site HTML form and
             // forces a CORS preflight for a cross-site fetch. Host + Fetch
@@ -1879,4 +2011,5 @@ export const __test__ = {
   trashRoot,
   apply,
   hostAllowed,
+  inheritedCut,
 }
