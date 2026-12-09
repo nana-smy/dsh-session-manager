@@ -150,6 +150,7 @@ POST /messages/export {sessionId, turns}   导出 Markdown
 - 宿主端加载成功，`GET /__dsh-session-manager/list` 返回 `{"ok":true,"rows":[],"trashCount":0}`；
 - 客户端包出现在启动清单里（`dsh-session-manager/client.js`），浏览器加载 200、无 console 报错；
 - **设置 → 会话管理** 面板正常渲染，见 `docs/verified-settings-panel.png`；
+- 0.1.28 收尾发布前回归，修复三类隐蔽问题。第一，Host 校验原先用 `127.` 字符串前缀，`127.attacker.example` 这类解析到本机的域名可以绕过；现在只接受完整的点分四段 loopback 地址，`127.attacker.example` 与 `127.0.0.1.attacker.example` 都返回 403。所有变更请求还额外要求 `x-dsh-session-manager: 1` 自定义头，跨站表单无法携带，形成 Host、Fetch Metadata、自定义头三层防护。第二，删除后的轮次重编号原本递归改写所有名为 `turn` 的字段，会篡改工具返回 JSON 里恰好同名的普通数据；现在只改事件顶层结构字段，`tool/result.meta` 等不透明载荷保持原样。第三，删除/撤销后写回的标题投影补齐了侧栏排序用的 `sessionListMetadata.lastPromptAt`，游标从“事件数量”改为“末事件 seq”，避免缓存越过日志尾部；种子会话还会按 `session/end-seed` 的新位置重算继承切割。真实页面验证：UI 删除首轮后标题仍在、侧栏时间不倒退；`127.attacker.example` 与缺少自定义头的 POST 均 403。
 - 0.1.27 修复两个发布级问题：一是插件的 HTTP 路由只检查 `Sec-Fetch-Site`，没有校验 `Host`，`Host: evil.example` 仍能读取列表甚至删除消息，存在 DNS rebinding 风险；现在只接受 loopback、`localhost`、`::1` 或 DSH 实际绑定地址，其他 Host 返回「拒绝非本机 Host 请求」。二是删除消息会同时清掉标题投影缓存，导致会话在侧栏从真实标题变成工作区名「demo」，直到下一轮才恢复；现在重写后写回一个仅含标题的最小投影，删除首轮立即仍显示原标题，页面也能正常加载和继续发送。
 - 0.1.26 增加会话级互斥：同一会话的删除/撤销同时只允许一个执行，第二个请求返回「同一会话正在执行另一个删除或撤销操作，请稍后再试」。此前两个并发删除会同时读旧日志，一个成功、另一个报 `Cannot read properties of null (reading 'close')`；更危险的是按旧轮次索引提交第二个请求会误删别的轮。真实页面同时发两个删除验证：一个成功、一个被明确拒绝，最终只剩 A/C/D，轮次 1/2/3 正常。
 - 0.1.25 增加生成中保护：会话正在流式生成回复时，拒绝消息删除与撤销，避免重写日志和正在进行的请求抢占同一份会话状态。真实页面用慢速 Mock 验证：生成中点删除返回「当前会话正在生成回复」；生成结束后普通删除、继续发送均正常。
