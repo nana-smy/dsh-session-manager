@@ -952,6 +952,23 @@ async function exportMessages(ctx, sessionId, selected) {
  * would make the artifact unreadable. The original file is copied to the backup
  * directory first and the rewrite is verified before the original is replaced.
  */
+function rebuildAgentContextViews(agent, session) {
+  // ReactLoopAgent captures RuntimeContextProjection and SystemPromptProjection
+  // at construction. They keep the pre-delete surface in memory even after the
+  // Session log is rebound, so the next model request can still include the
+  // deleted turn and omit the just-sent message. Rebuild both against the
+  // rebound Session; the inbox/model readers resolve state dynamically.
+  try {
+    if (agent?.runtimeContext?.constructor) {
+      agent.runtimeContext = new agent.runtimeContext.constructor(agent.ctx, session)
+    }
+    if (agent?.systemPrompt?.constructor) {
+      agent.systemPrompt = new agent.systemPrompt.constructor(session)
+    }
+    if (agent !== undefined) agent.requestSurfaceGeneration = session.surface.contentGeneration
+  } catch { /* best effort; never block the rewrite */ }
+}
+
 function syncAgentTurnCounter(agent, events) {
   const lastTurn = events.reduce((max, event) => (
     event?.type === 'turn/start' && Number.isSafeInteger(event?.data?.turn)
@@ -1302,8 +1319,15 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
     liveSession.firstLiveSeq = rebuiltLive.firstLiveSeq
     liveSession.firstLifecycleSeq = rebuiltLive.firstLifecycleSeq
     liveSession.inheritedEventCount = rebuiltLive.inheritedEventCount
+    // Session.deriveMessages() caches derived transcript and refreshes only on
+    // contentGeneration change. A rebuilt SurfaceManager can reuse the same
+    // generation, leaving the request built from the pre-delete transcript.
+    liveSession.derived = []
+    liveSession.derivedNodes = 0
+    liveSession.derivedGeneration = -1
     clearSessionProjectionCaches(ctx, liveSession)
     syncAgentTurnCounter(liveAgent, finalEvents)
+    rebuildAgentContextViews(liveAgent, liveSession)
   }
   // The persistence layer keeps its own write cursor, opened before the
   // rewrite. Rewriting the file behind that handle leaves the cursor on the
@@ -1424,6 +1448,7 @@ async function restoreMessages(ctx, sessionId, backup) {
     liveSession.inheritedEventCount = rebuiltLive.inheritedEventCount
     clearSessionProjectionCaches(ctx, liveSession)
     syncAgentTurnCounter(liveAgent, finalEvents)
+    rebuildAgentContextViews(liveAgent, liveSession)
   }
   const persistence = service(ctx, 'sessionPersistence')
   const oldHandle = persistence?.tracker?.writers?.get?.(sessionId)
