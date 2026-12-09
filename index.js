@@ -92,6 +92,28 @@ const UNDO_WINDOW_MS = 5 * 60 * 1000
 const BACKUP_NAME = /^[A-Za-z0-9_-]+\.\d{14,17}\.jsonl(\.zstd)?$/
 
 /**
+ * One mutating transaction per session at a time. Two overlapping deletes
+ * would otherwise read the same log, each rewrite a different turn number, and
+ * the later write would silently undo the earlier one (DSH's persistence
+ * handle also throws "Cannot read properties of null (reading 'close')").
+ * Rejecting the second operation is safer than remapping its now-stale turn
+ * index against the first operation's result.
+ */
+const SESSION_MUTATIONS = new Map()
+async function withSessionMutation(sessionId, task) {
+  if (SESSION_MUTATIONS.has(sessionId)) {
+    throw new Error('同一会话正在执行另一个删除或撤销操作，请稍后再试')
+  }
+  const token = Symbol(sessionId)
+  SESSION_MUTATIONS.set(sessionId, token)
+  try {
+    return await task()
+  } finally {
+    if (SESSION_MUTATIONS.get(sessionId) === token) SESSION_MUTATIONS.delete(sessionId)
+  }
+}
+
+/**
  * Delete backups that are past the five minute undo window. The restore route
  * also checks the file's age, so a slow cleanup tick can never resurrect a
  * message after the deadline.
@@ -1022,7 +1044,7 @@ function renumberTurnData(events) {
   return events.map((event) => ({ ...walk(event), seq: event.seq }))
 }
 
-async function deleteMessages(ctx, sessionId, selected, selectedParts) {
+async function deleteMessagesLocked(ctx, sessionId, selected, selectedParts) {
   const log = await readSessionLog(sessionId)
   const turns = foldTurns(log.events)
   const targets = selected.filter((index) => turns.has(index)).sort((a, b) => a - b)
@@ -1361,6 +1383,10 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
   }
 }
 
+async function deleteMessages(ctx, sessionId, selected, selectedParts) {
+  return withSessionMutation(sessionId, () => deleteMessagesLocked(ctx, sessionId, selected, selectedParts))
+}
+
 /**
  * Put a message-deletion backup back in place (the "撤销" on the drawer toast).
  *
@@ -1368,7 +1394,7 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
  * session id and live inside the backup directory. The copy is verified before
  * it replaces the live log.
  */
-async function restoreMessages(ctx, sessionId, backup) {
+async function restoreMessagesLocked(ctx, sessionId, backup) {
   const name = path.basename(String(backup || ''))
   if (!new RegExp(`^${SAFE_ID.source.slice(1, -1)}\\.\\d{14,17}\\.jsonl(\\.zstd)?$`).test(name)) {
     throw new Error('无效的消息备份文件名')
@@ -1476,6 +1502,10 @@ async function restoreMessages(ctx, sessionId, backup) {
   await fsp.unlink(file).catch(() => undefined)
   await fsp.unlink(`${file}.undo.json`).catch(() => undefined)
   return { sessionId, restoredFrom: name, events: finalEvents.length }
+}
+
+async function restoreMessages(ctx, sessionId, backup) {
+  return withSessionMutation(sessionId, () => restoreMessagesLocked(ctx, sessionId, backup))
 }
 
 async function compressLogText(text) {
