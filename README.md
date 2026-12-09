@@ -150,6 +150,12 @@ POST /messages/export {sessionId, turns}   导出 Markdown
 - 宿主端加载成功，`GET /__dsh-session-manager/list` 返回 `{"ok":true,"rows":[],"trashCount":0}`；
 - 客户端包出现在启动清单里（`dsh-session-manager/client.js`），浏览器加载 200、无 console 报错；
 - **设置 → 会话管理** 面板正常渲染，见 `docs/verified-settings-panel.png`；
+- 0.1.22 修复删除后 `/compact` 的深层状态残留：删除只重绑了 Session 事件数组，TokenMeter 的 fold、Agent 的 turnBoundary 投影和 ReactLoopAgent 的 `lastTurn` 仍停在删除前，导致压缩后 `turn/start` 从 2 跳到 4，宿主重启报 `turn/start does not open the expected turn`；页面底部也残留「3 轮 3 步」。现在重写后清空该 Session 的全部投影缓存，并按重编号后的日志同步 Agent 的轮次计数器。真实页面验证：删中间轮 → `/compact` → 继续发送 → 宿主重启，历史正常加载，日志轮次连续为 1/2/3。另修复撤销会整份回滚备份、把删除后新发送的消息一起丢掉的问题：删除时记录 postSeq，若之后已有新事件则拒绝撤销并提示「删除后已有新消息」，不再静默丢数据。
+- 0.1.21 改回不卸载活会话：删除前 flush，重写后把同一个 Session 对象原地重绑到重编号事件数组，避免 Web 客户端持有的 RPC/Agent 句柄失效。0.1.18~0.1.20 卸载 session/agent 后，页面即使重载也拿不回旧句柄，发送消息会静默无响应或跳 seq。
+- 0.1.20 只删除助手回复时保留 step/start、step/end。0.1.19 把 step 边界一并删掉，留下 user 与 system/message，DSH 重载时报 `system/message does not match an open turn and step`。
+- 0.1.19 删除成功后自动重载页面，并把撤销凭证写入 localStorage，重载后恢复 5 分钟撤销 Toast。0.1.18 已移除旧 session/agent，但旧页面的 RPC 绑定仍指向已删除对象，继续发消息会静默无响应；重载后由新页面从重写后的日志重建会话。
+- 0.1.18 删除时同时移除 Agent 注册表里的同一 session。只删 session store 会让旧 Agent 保留压缩前的 seq 高水位，删除后继续发消息时新事件从旧序号开始，DSH 报 `session event stream skipped seq N`。
+- 0.1.17 修复手动 `/compact` 后再删除命中摘要的消息时，`command/done.sourceEventSeq` 仍指向被移除的摘要导致 DSH 重载报 `SessionFormatError: command sourceEventSeq must name an earlier event`。删除压缩摘要时连同对应的 `command/run` / `command/done` 一起移除；重编号时同步重映射 `sourceEventSeq`、`sourceEventSeqs`、`shadowedSeqs` 和 `surfaceOp`。
 - 0.1.16 删除窗口改为 5 分钟：备份超过 5 分钟后无法恢复，后台定时清理；行内「撤销」Toast 同步保留 5 分钟并带关闭按钮。删除消息时若命中已压缩摘要，整条摘要及对应替换节点失效（原消息仍在日志里，保留消息不会丢）；撤销仍用整份备份还原，包括摘要。
 - 0.1.15 修复真实 DSH 会话删除后正文报 `delivery throughSeq must precede its marker` 的问题：删除消息重写日志时，DSH 的 `session-log-deepseek/delivery-accepted` 运行态标记也带有序号引用，原先只重排事件自身 `seq`，标记里的 `throughSeq` 变成悬空值，刷新正文即失败。现在重写时直接丢弃这类运行态标记，保留全部对话事件。新增对应回归测试。同时把行内删除后的「撤销」Toast 改到 body 级，避免选择条卸载时一并消失；撤销按钮固定为亮蓝色，不再被深色变量解析成近黑色。深色模式不再只依赖 `prefers-color-scheme`，改为识别 DSH 的 `data-ds-dark-theme` / `data-ds-theme-source="dark"`，选择条、确认层和选中阴影在应用内切深色时同步变暗。
 - 0.1.14 行内勾选增加豆包式选中阴影框：选中消息外包一层浅蓝底、1px 品牌色圆角边和柔和投影，未选中不显示；深色模式同步换成半透明深色底与深投影。选择条和左侧圆形勾选保留。
