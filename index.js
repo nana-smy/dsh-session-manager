@@ -108,7 +108,14 @@ function hostAllowed(hostHeader, bindHost) {
   } catch {
     return false
   }
-  if (hostname === 'localhost' || hostname === '::1' || /^127\./.test(hostname)) return true
+  if (hostname === 'localhost' || hostname === '::1') return true
+  // Match a whole dotted-quad loopback address, not a string prefix: a domain
+  // like `127.attacker.example` must not pass just because it starts with 127.
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname)
+  if (ipv4 !== null) {
+    const octets = ipv4.slice(1).map(Number)
+    if (octets.every((value) => value <= 255) && octets[0] === 127) return true
+  }
   const bind = String(bindHost ?? '').split('%')[0].replace(/^\[|\]$/g, '').toLowerCase()
   return bind !== '' && hostname === bind
 }
@@ -408,21 +415,48 @@ async function readProjection(sessionId) {
  * ("demo") until another turn regenerates it. Keep a minimal title-only record
  * so deleting a message does not visibly rename the conversation.
  */
-async function writeTitleProjection(sessionId, title, seq, header) {
-  if (typeof title !== 'string' || title.trim() === '') return
+function isHumanUserEvent(event) {
+  if (event?.type !== 'user/message') return false
+  if (event?.data?.source?.kind === 'user') return true
+  const content = event?.data?.content
+  const text = Array.isArray(content) ? content.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('') : ''
+  return !text.trimStart().startsWith('<system-reminder')
+}
+
+function inheritedCut(events, fallback = 0, isSeeded = false) {
+  // Normal sessions also carry a `session/end-seed` marker, but it is not their
+  // inherited prefix length. Only a forked session's identity owns a non-zero
+  // cut; deleting an inherited turn moves that marker left, so prefer the
+  // marker position there and keep ordinary sessions at zero.
+  if (isSeeded !== true) return 0
+  const index = events.findIndex((event) => event?.type === 'session/end-seed')
+  if (index >= 0) return index
+  return Number.isSafeInteger(fallback) && fallback >= 0 ? fallback : 0
+}
+
+async function writeTitleProjection(sessionId, title, seq, header, inheritedEventCount = 0, lastPromptAt) {
+  const cleanTitle = typeof title === 'string' ? title.trim() : ''
+  const promptTime = Number.isSafeInteger(lastPromptAt) ? lastPromptAt : undefined
+  if (cleanTitle === '' && promptTime === undefined) return
   const identity = {
     formatVersion: Number.isSafeInteger(header?.version) ? header.version : 4,
     createdAt: Number.isSafeInteger(header?.createdAt) ? header.createdAt : 0,
     cwd: typeof header?.cwd === 'string' ? header.cwd : '',
     isSeeded: header?.isSeeded === true,
-    inheritedEventCount: 0,
+    inheritedEventCount: Number.isSafeInteger(inheritedEventCount) && inheritedEventCount >= 0 ? inheritedEventCount : 0,
+  }
+  const rowSeq = Number.isSafeInteger(seq) ? seq : 0
+  const rows = {}
+  if (cleanTitle !== '') rows.title = { ver: 1, seq: rowSeq, val: cleanTitle }
+  // The sidebar sorts and labels rows from this projection, independently of
+  // the title. A title-only cache kept the name but made the conversation fall
+  // back to its creation time after a delete. Rebuild the tiny metadata row too.
+  if (promptTime !== undefined) {
+    rows.sessionListMetadata = { ver: 1, seq: rowSeq, val: { blank: false, lastPromptAt: promptTime } }
   }
   const record = {
     version: 7,
-    record: {
-      identity,
-      rows: { title: { ver: 1, seq: Number.isSafeInteger(seq) ? seq : 0, val: title.trim() } },
-    },
+    record: { identity, rows },
   }
   await fsp.mkdir(projCacheDir(), { recursive: true }).catch(() => undefined)
   await fsp
@@ -1074,17 +1108,24 @@ function renumberTurnData(events) {
   }
   const base = order.length > 0 && order[0] > 0 ? 1 : 0
   const map = new Map(order.map((value, index) => [value, base + index]))
-  const walk = (value) => {
-    if (Array.isArray(value)) return value.map(walk)
-    if (value === null || typeof value !== 'object') return value
-    const next = {}
-    for (const [key, child] of Object.entries(value)) {
-      if ((key === 'turn' || key === 'turnNumber') && Number.isSafeInteger(child) && map.has(child)) next[key] = map.get(child)
-      else next[key] = walk(child)
+  // Rewrite ONLY the structural turn fields at the top level of event data.
+  // A recursive walk would also rewrite arbitrary tool arguments/results/meta
+  // that happen to contain a key named `turn` (perfectly legal JSON), silently
+  // corrupting user data when an earlier turn is deleted.
+  const remap = (event) => {
+    const data = event?.data
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) return event
+    let changed = false
+    const next = { ...data }
+    for (const key of ['turn', 'turnNumber']) {
+      if (Number.isSafeInteger(data[key]) && map.has(data[key])) {
+        next[key] = map.get(data[key])
+        changed = true
+      }
     }
-    return next
+    return changed ? { ...event, data: next } : event
   }
-  return events.map((event) => ({ ...walk(event), seq: event.seq }))
+  return events.map((event) => ({ ...remap(event), seq: event.seq }))
 }
 
 async function deleteMessagesLocked(ctx, sessionId, selected, selectedParts) {
@@ -1263,39 +1304,17 @@ async function deleteMessagesLocked(ctx, sessionId, selected, selectedParts) {
   const backupName = `${sessionId}.${stamp}${liveLog.compressed ? '.jsonl.zstd' : '.jsonl'}`
   await fsp.copyFile(liveLog.log, path.join(backupDir, backupName))
 
-  const oldTurns = [...new Set(kept.filter((event) => event?.type === 'turn/start').map((event) => event?.data?.turn))]
-    .filter((value) => Number.isSafeInteger(value))
-    .sort((a, b) => a - b)
-  const turnBase = oldTurns.length > 0 && oldTurns[0] > 0 ? 1 : 0
-  const turnMap = new Map(oldTurns.map((value, index) => [value, turnBase + index]))
-  const rewriteTurn = (value) => {
-    if (Array.isArray(value)) return value.map(rewriteTurn)
-    if (value === null || typeof value !== 'object') return value
-    const next = {}
-    for (const [key, child] of Object.entries(value)) {
-      if ((key === 'turn' || key === 'turnNumber') && Number.isSafeInteger(child) && turnMap.has(child)) {
-        next[key] = turnMap.get(child)
-      } else {
-        next[key] = rewriteTurn(child)
-      }
-    }
-    return next
-  }
   const seqToIndex = new Map(kept.map((event, index) => [event?.seq, index]))
-  const isHumanUser = (event) => {
-    if (event?.type !== 'user/message') return false
-    const content = event?.data?.content
-    const text = Array.isArray(content) ? content.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('') : ''
-    return !text.trimStart().startsWith('<system-reminder')
-  }
+  const isHumanUser = isHumanUserEvent
   const humanIndexes = kept.map((event, index) => (isHumanUser(event) ? index : -1)).filter((index) => index >= 0)
+  const lastPromptAt = [...kept].reverse().find(isHumanUser)?.time
   const remapSeq = (value) => {
     if (!Number.isSafeInteger(value)) return undefined
     return seqToIndex.has(value) ? seqToIndex.get(value) : undefined
   }
   const remapSeqList = (values) => values.map(remapSeq).filter((value) => Number.isSafeInteger(value))
   const renumbered = renumberTurnData(kept.map((event, index) => {
-    const copy = { ...rewriteTurn(event), seq: index }
+    const copy = { ...event, seq: index }
     // Every seq-bearing reference survives renumbering only if its target
     // survived too. command/done.sourceEventSeq is the immediate example;
     // surface replacement spans and compaction shadow lists use the same rule.
@@ -1384,7 +1403,7 @@ async function deleteMessagesLocked(ctx, sessionId, selected, selectedParts) {
   }
   await fsp.rename(tempPath, liveLog.log)
   await removeProjection(sessionId)
-  await writeTitleProjection(sessionId, titleEvent?.data?.title, finalEvents.length, liveLog.header)
+  await writeTitleProjection(sessionId, titleEvent?.data?.title, Math.max(0, finalEvents.length - 1), liveLog.header, inheritedCut(finalEvents, liveSession?.inheritedEventCount, liveLog.header?.isSeeded), lastPromptAt)
   if (rebuiltLive !== null && liveSession !== undefined) {
     liveSession.log = rebuiltLive.log
     liveSession.surfaceManager = rebuiltLive.surfaceManager
@@ -1523,8 +1542,10 @@ async function restoreMessagesLocked(ctx, sessionId, backup) {
   await writeTitleProjection(
     sessionId,
     [...backupEvents].reverse().find((event) => event?.type === 'session/title' && typeof event?.data?.title === 'string' && event.data.title.trim() !== '')?.data?.title,
-    finalEvents.length,
+    Math.max(0, finalEvents.length - 1),
     live.header,
+    inheritedCut(finalEvents, liveSession?.inheritedEventCount, live.header?.isSeeded),
+    [...backupEvents].reverse().find(isHumanUserEvent)?.time,
   )
   if (rebuiltLive !== null && liveSession !== undefined) {
     liveSession.log = rebuiltLive.log
@@ -1761,6 +1782,16 @@ export function apply(ctx) {
               res.end(JSON.stringify({ ok: false, message: '拒绝非本机 Host 请求' }))
               return
             }
+            // A custom header cannot be attached by a cross-site HTML form and
+            // forces a CORS preflight for a cross-site fetch. Host + Fetch
+            // Metadata already fence the route; this is the third independent
+            // layer for older browsers or clients that omit Sec-Fetch-Site.
+            const mutating = req.method !== undefined && req.method !== 'GET' && req.method !== 'HEAD'
+            if (mutating && req.headers['x-dsh-session-manager'] !== '1') {
+              res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' })
+              res.end(JSON.stringify({ ok: false, message: '缺少会话管理请求标识' }))
+              return
+            }
             const response = await handleRoute(ctx, toRequest(req))
             res.writeHead(response.status, Object.fromEntries(response.headers))
             res.end(await response.text())
@@ -1847,4 +1878,5 @@ export const __test__ = {
   dshHome,
   trashRoot,
   apply,
+  hostAllowed,
 }
