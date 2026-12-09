@@ -514,6 +514,14 @@ async function disposeLive(ctx, sessionId) {
     if (liveMap !== undefined) liveMap.delete(sessionId)
     if (typeof store.dispose === 'function') store.dispose(sessionId)
     else if (typeof live.detach === 'function') live.detach()
+    // The session store and the agent registry are separate maps that share
+    // the session id. Dropping only the session entry leaves the old Agent
+    // object holding the pre-rewrite seq counter; the next append then starts
+    // at the old high-water mark and DSH rejects the log with
+    // "session event stream skipped seq N". Remove the agent entry too.
+    const agents = service(ctx, 'agents')
+    const agentMap = agents?.store instanceof Map ? agents.store : undefined
+    if (agentMap !== undefined) agentMap.delete(sessionId)
   } catch (error) {
     warn('dispose failed', sessionId, textOf(error))
     return false
@@ -944,6 +952,57 @@ async function exportMessages(ctx, sessionId, selected) {
  * would make the artifact unreadable. The original file is copied to the backup
  * directory first and the rewrite is verified before the original is replaced.
  */
+function syncAgentTurnCounter(agent, events) {
+  const lastTurn = events.reduce((max, event) => (
+    event?.type === 'turn/start' && Number.isSafeInteger(event?.data?.turn)
+      ? Math.max(max, event.data.turn)
+      : max
+  ), 0)
+  const phase = agent?.phase
+  if (phase === undefined || (phase.kind !== 'idle' && phase.kind !== 'maintenance')) return
+  phase.lastTurn = lastTurn
+}
+
+function clearSessionProjectionCaches(ctx, session) {
+  // Every registered projection keeps a WeakMap cell keyed by the live
+  // Session object. Rewriting the log in place leaves those cells at the old
+  // cursor: TokenMeter sees stale priced nodes, and the agent's turn-boundary
+  // projection keeps a stale nextTurn, so the next /compact starts at turn 4
+  // after the log was renumbered to 2. Drop every cell for this Session and
+  // let each projection replay from the renumbered log.
+  const projections = service(ctx, 'sessionProjections')
+  try {
+    const registrations = projections?.registrations
+    if (registrations?.values !== undefined) {
+      for (const registration of registrations.values()) registration?.cells?.delete?.(session)
+    }
+  } catch { /* internal shape changed; fall through to token-meter eviction */ }
+  const meter = service(ctx, 'tokenMeter')
+  try { meter?.states?.delete?.(session) } catch { /* best effort */ }
+}
+
+function renumberTurnData(events) {
+  const order = []
+  for (const event of events) {
+    if (event?.type === 'turn/start' && Number.isSafeInteger(event?.data?.turn) && !order.includes(event.data.turn)) {
+      order.push(event.data.turn)
+    }
+  }
+  const base = order.length > 0 && order[0] > 0 ? 1 : 0
+  const map = new Map(order.map((value, index) => [value, base + index]))
+  const walk = (value) => {
+    if (Array.isArray(value)) return value.map(walk)
+    if (value === null || typeof value !== 'object') return value
+    const next = {}
+    for (const [key, child] of Object.entries(value)) {
+      if ((key === 'turn' || key === 'turnNumber') && Number.isSafeInteger(child) && map.has(child)) next[key] = map.get(child)
+      else next[key] = walk(child)
+    }
+    return next
+  }
+  return events.map((event) => ({ ...walk(event), seq: event.seq }))
+}
+
 async function deleteMessages(ctx, sessionId, selected, selectedParts) {
   const log = await readSessionLog(sessionId)
   const turns = foldTurns(log.events)
@@ -955,8 +1014,17 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
     if (!turns.has(part.turn)) throw new Error(`没有第 ${part.turn + 1} 轮对话`)
   }
 
-  await disposeLive(ctx, sessionId)
-  // Re-open after disposal: the flush may have appended the final drain.
+  // Do NOT detach the live session here. The web client keeps an RPC handle
+  // to the existing Agent object; removing the registry entries leaves that
+  // handle pointing at a log that no longer exists on disk and the next send
+  // is silently dropped. Flush first, rewrite the file, then rebind the same
+  // Session object to the renumbered event array in place.
+  const liveSessions = service(ctx, 'sessions')
+  const liveAgents = service(ctx, 'agents')
+  const liveSession = liveSessions?.get?.(sessionId)
+  const liveAgent = liveAgents?.get?.(sessionId)
+  if (liveSession !== undefined) await liveSessions.flush(liveSession).catch(() => undefined)
+  // Re-read after the flush: it may have appended the final drain.
   const liveLog = await readSessionLog(sessionId)
   const liveTurns = foldTurns(liveLog.events)
   const rolesByTurn = new Map()
@@ -966,21 +1034,32 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
     set.add(part.role)
     rolesByTurn.set(part.turn, set)
   }
-  // Selecting every side a turn actually has means the whole turn goes; selecting
-  // only one side keeps the other bubble and the turn boundaries intact.
+  // Deleting the user side takes the whole turn: DSH's surface validator
+  // requires every turn that starts with a system head to be opened by its user
+  // message, so an assistant reply left without its prompt makes the stored log
+  // unreadable ("system/message requires a protected first surface head"). An
+  // assistant-only deletion is valid and keeps the user bubble.
   const wholeTurns = new Set()
   for (const [index, roleSet] of rolesByTurn) {
     const turn = liveTurns.get(index)
     if (turn === undefined) continue
-    const hasUser = turn.user.length > 0
-    const hasAssistant = turn.assistant.length > 0 || (turn.chunks ?? '') !== ''
-    if ((!hasUser || roleSet.has('user')) && (!hasAssistant || roleSet.has('assistant'))) wholeTurns.add(index)
+    if (roleSet.has('user')) wholeTurns.add(index)
   }
   const isAssistantSide = (event) => {
     const type = event?.type
+    // Keep step/start and step/end even when the assistant message goes away.
+    // DSH validates that system/message sits inside an open turn and step; a
+    // surviving user turn without its step pair is rejected on reload as
+    // "system/message does not match an open turn and step".
     return typeof type === 'string'
-      && (type.startsWith('assistant/') || type.startsWith('step/') || type.startsWith('tool/'))
+      && (type.startsWith('assistant/') || type.startsWith('tool/'))
   }
+  // The first system message is the session's protected surface head. DSH
+  // refuses a stored log whose first turn does not open with it, so when the
+  // first turn is deleted the head is carried into the new first turn instead
+  // of disappearing with the turn.
+  const protectedHead = liveLog.events.find((event) => event?.type === 'system/message')
+  let headNeedsRehome = false
   let kept = []
   let keptMessages = 0
   const deletedSeqs = new Set()
@@ -997,13 +1076,20 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
       || (rolesByTurn.get(index)?.has('user') && event?.type === 'user/message')
       || (rolesByTurn.get(index)?.has('assistant') && isAssistantSide(event))
     if (drop) {
-      if (Number.isSafeInteger(event?.seq)) deletedSeqs.add(event.seq)
+      if (protectedHead !== undefined && event === protectedHead) headNeedsRehome = true
+      else if (Number.isSafeInteger(event?.seq)) deletedSeqs.add(event.seq)
       continue
     }
     kept.push(event)
     if (event?.type === 'user/message' || event?.type === 'assistant/message' || event?.type === 'assistant/chunk') keptMessages += 1
   }
   if (keptMessages === 0) throw new Error('至少保留一条消息；要清空请直接删除整个会话')
+  if (headNeedsRehome && protectedHead !== undefined) {
+    const firstStep = kept.findIndex((event) => event?.type === 'step/start')
+    if (firstStep < 0) throw new Error('找不到新首轮的 step，无法保留系统头')
+    const head = { ...protectedHead, data: { ...protectedHead.data } }
+    kept.splice(firstStep + 1, 0, head)
+  }
   // Compaction summaries are single model-written text blocks. If one shadowed
   // a deleted message, there is no reliable way to cut only those sentences
   // out, so invalidate that summary and its replacement whole. The original
@@ -1011,11 +1097,13 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
   // backup keeps the compacted form for undo.
   if (deletedSeqs.size > 0) {
     const affectedCompactions = new Set()
+    const affectedCommandIds = new Set()
     for (const event of liveLog.events) {
       if (event?.type !== 'compaction/summary') continue
       const shadowed = event?.data?.shadowedSeqs
       if (!Array.isArray(shadowed) || !shadowed.some((seq) => deletedSeqs.has(seq))) continue
       if (typeof event?.data?.compactionId === 'string') affectedCompactions.add(event.data.compactionId)
+      if (typeof event?.data?.sourceCommandId === 'string') affectedCommandIds.add(event.data.sourceCommandId)
     }
     kept = kept.filter((event) => {
       const type = typeof event?.type === 'string' ? event.type : ''
@@ -1024,6 +1112,14 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
         const shadowed = event?.data?.shadowedSeqs
         if (Array.isArray(shadowed) && shadowed.some((seq) => deletedSeqs.has(seq))) return false
       }
+      // A manual /compact leaves a command/run + command/done pair whose
+      // sourceEventSeq points at the summary event. Removing that summary
+      // without removing the command pair leaves a dangling seq and DSH
+      // rejects the log on reload ("command sourceEventSeq must name an
+      // earlier event"). Drop the pair together with the compaction.
+      if ((type === 'command/run' || type === 'command/done')
+        && typeof event?.data?.commandId === 'string'
+        && affectedCommandIds.has(event.data.commandId)) return false
       if (event?.surfaceOp?.op === 'replace'
         && Array.isArray(event?.sourceEventSeqs)
         && event.sourceEventSeqs.some((seq) => deletedSeqs.has(seq))) return false
@@ -1103,8 +1199,47 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
     return !text.trimStart().startsWith('<system-reminder')
   }
   const humanIndexes = kept.map((event, index) => (isHumanUser(event) ? index : -1)).filter((index) => index >= 0)
-  const renumbered = kept.map((event, index) => {
+  const remapSeq = (value) => {
+    if (!Number.isSafeInteger(value)) return undefined
+    return seqToIndex.has(value) ? seqToIndex.get(value) : undefined
+  }
+  const remapSeqList = (values) => values.map(remapSeq).filter((value) => Number.isSafeInteger(value))
+  const renumbered = renumberTurnData(kept.map((event, index) => {
     const copy = { ...rewriteTurn(event), seq: index }
+    // Every seq-bearing reference survives renumbering only if its target
+    // survived too. command/done.sourceEventSeq is the immediate example;
+    // surface replacement spans and compaction shadow lists use the same rule.
+    if (copy.data !== undefined && typeof copy.data === 'object') {
+      if (Number.isSafeInteger(copy.data.sourceEventSeq)) {
+        const mapped = remapSeq(copy.data.sourceEventSeq)
+        if (mapped === undefined) delete copy.data.sourceEventSeq
+        else copy.data.sourceEventSeq = mapped
+      }
+      if (Array.isArray(copy.data.shadowedSeqs)) {
+        copy.data.shadowedSeqs = remapSeqList(copy.data.shadowedSeqs)
+      }
+      if (copy.data.shadowedRange && typeof copy.data.shadowedRange === 'object') {
+        const range = { ...copy.data.shadowedRange }
+        for (const key of ['start', 'end']) {
+          if (!Number.isSafeInteger(range[key])) continue
+          const mapped = remapSeq(range[key])
+          if (mapped === undefined) delete range[key]
+          else range[key] = mapped
+        }
+        copy.data.shadowedRange = range
+      }
+    }
+    if (Array.isArray(copy.sourceEventSeqs)) copy.sourceEventSeqs = remapSeqList(copy.sourceEventSeqs)
+    if (copy.surfaceOp && typeof copy.surfaceOp === 'object') {
+      const op = { ...copy.surfaceOp }
+      for (const key of ['startSeq', 'endSeq']) {
+        if (!Number.isSafeInteger(op[key])) continue
+        const mapped = remapSeq(op[key])
+        if (mapped === undefined) delete op[key]
+        else op[key] = mapped
+      }
+      copy.surfaceOp = op
+    }
     if (copy.type === 'session/title' && copy.data !== undefined) {
       if (copy.data.source?.kind === 'user') {
         // A user-chosen title must not cite any message.
@@ -1118,8 +1253,19 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
       }
     }
     return copy
-  })
-  const plaintext = [liveLog.headerLine, ...renumbered.map((event) => JSON.stringify(event))].join('\n') + '\n'
+  }))
+  // Rebuild a Session over the renumbered events so a live agent can be
+  // rebound without a host restart. The constructor appends the normal
+  // session/end-seed marker; include it in the file so the next append's seq
+  // still matches the persisted log length.
+  let rebuiltLive = null
+  if (liveSession !== undefined && liveAgent !== undefined && typeof liveSession.constructor?.create === 'function') {
+    try {
+      rebuiltLive = liveSession.constructor.create(sessionId, renumbered.map((event) => ({ ...event })), liveSession.header, undefined, liveSession.surfaceManager?.projections ?? [])
+    } catch { rebuiltLive = null }
+  }
+  const finalEvents = rebuiltLive === null ? renumbered : rebuiltLive.log
+  const plaintext = [liveLog.headerLine, ...finalEvents.map((event) => JSON.stringify(event))].join('\n') + '\n'
   let payload = Buffer.from(plaintext, 'utf8')
   if (liveLog.compressed) {
     if (typeof zlib.zstdCompressSync !== 'function') {
@@ -1132,7 +1278,7 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
         : zlib.zstdCompressSync(Buffer.from(value, 'utf8'))
     // DSH stores the header as its own zstd frame, followed by event frames.
     const headerFrame = pack(liveLog.headerLine + '\n')
-    const bodyFrame = pack(renumbered.map((event) => JSON.stringify(event)).join('\n') + '\n')
+    const bodyFrame = pack(finalEvents.map((event) => JSON.stringify(event)).join('\n') + '\n')
     payload = Buffer.concat([headerFrame, bodyFrame])
   }
 
@@ -1142,12 +1288,37 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
   const check = decodeLogBuffer(await fsp.readFile(tempPath), liveLog.compressed)
   const checkLines = check.split('\n').filter((line) => line.trim().length > 0)
   JSON.parse(checkLines[0])
-  if (checkLines.length !== renumbered.length + 1) {
+  if (checkLines.length !== finalEvents.length + 1) {
     await fsp.rm(tempPath, { force: true })
     throw new Error('重写校验失败，已保留原日志')
   }
   await fsp.rename(tempPath, liveLog.log)
   await removeProjection(sessionId)
+  if (rebuiltLive !== null && liveSession !== undefined) {
+    liveSession.log = rebuiltLive.log
+    liveSession.surfaceManager = rebuiltLive.surfaceManager
+    liveSession.header = rebuiltLive.header
+    liveSession.eventsSnapshot = undefined
+    liveSession.firstLiveSeq = rebuiltLive.firstLiveSeq
+    liveSession.firstLifecycleSeq = rebuiltLive.firstLifecycleSeq
+    liveSession.inheritedEventCount = rebuiltLive.inheritedEventCount
+    clearSessionProjectionCaches(ctx, liveSession)
+    syncAgentTurnCounter(liveAgent, finalEvents)
+  }
+  // The persistence layer keeps its own write cursor, opened before the
+  // rewrite. Rewriting the file behind that handle leaves the cursor on the
+  // old length, so the next append fails with "append seq mismatch". Close it
+  // and open a fresh write handle over the renumbered file; live routing
+  // (`writers.get(id)`) then points at the new cursor.
+  const persistence = service(ctx, 'sessionPersistence')
+  const oldHandle = persistence?.tracker?.writers?.get?.(sessionId)
+  if (oldHandle !== undefined && typeof oldHandle.close === 'function') {
+    await oldHandle.close().catch((error) => warn('old persistence handle close failed', sessionId, textOf(error)))
+  }
+  if (typeof persistence?.open === 'function') {
+    await persistence.open(sessionId, 'write').catch((error) => warn('persistence reopen failed', sessionId, textOf(error)))
+  }
+  await fsp.writeFile(path.join(backupDir, `${backupName}.undo.json`), JSON.stringify({ postSeq: finalEvents.length }), 'utf8').catch(() => undefined)
   return {
     sessionId,
     removedTurns: [...new Set([...targets, ...wholeTurns])],
@@ -1179,16 +1350,60 @@ async function restoreMessages(ctx, sessionId, backup) {
   }
 
   const source = file.endsWith('.zstd')
-  await disposeLive(ctx, sessionId)
+  const liveSessions = service(ctx, 'sessions')
+  const liveAgents = service(ctx, 'agents')
+  const liveSession = liveSessions?.get?.(sessionId)
+  const liveAgent = liveAgents?.get?.(sessionId)
+  if (liveSession !== undefined) await liveSessions.flush(liveSession).catch(() => undefined)
   const live = await readSessionLog(sessionId).catch(() => undefined)
   const target = live?.log
   if (!target) throw new Error('找不到会话日志，无法恢复')
   const targetCompressed = target.endsWith('.zstd')
+  const undoMetaPath = `${file}.undo.json`
+  try {
+    const meta = JSON.parse(await fsp.readFile(undoMetaPath, 'utf8'))
+    const currentText = decodeLogBuffer(await fsp.readFile(target), targetCompressed)
+    const currentCount = currentText.split('\n').filter((line) => line.trim().length > 0).length - 1
+    if (Number.isSafeInteger(meta?.postSeq) && currentCount > meta.postSeq) {
+      throw new Error('删除后已有新消息，撤销会使这些消息丢失，已拒绝撤销')
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
 
-  let buffer = await fsp.readFile(file)
-  if (source !== targetCompressed) {
-    const text = decodeLogBuffer(buffer, source)
-    buffer = targetCompressed ? await compressLogText(text) : Buffer.from(text, 'utf8')
+  const backupText = decodeLogBuffer(await fsp.readFile(file), source)
+  const backupLines = backupText.split('\n').filter((line) => line.trim().length > 0)
+  JSON.parse(backupLines[0])
+  const backupEvents = backupLines.slice(1).map((line) => JSON.parse(line))
+
+  // Rebuild over the backup events so the file and the live Session agree on
+  // the appended end-seed marker; otherwise the next send starts one seq ahead.
+  let rebuiltLive = null
+  if (liveSession !== undefined && liveAgent !== undefined && typeof liveSession.constructor?.create === 'function') {
+    try {
+      rebuiltLive = liveSession.constructor.create(sessionId, backupEvents.map((event) => ({ ...event })), liveSession.header, undefined, liveSession.surfaceManager?.projections ?? [])
+    } catch { rebuiltLive = null }
+  }
+  const finalEvents = rebuiltLive === null ? backupEvents : rebuiltLive.log
+  const plaintext = [live.headerLine, ...finalEvents.map((event) => JSON.stringify(event))].join('\n') + '\n'
+  // A zstd session log is one frame containing exactly the header line, then
+  // event frames. Compressing the whole plaintext into one frame makes the
+  // persistence backend reject the file (`first frame is not exactly one
+  // header line`), so keep the split used by the delete rewrite.
+  let buffer
+  if (targetCompressed) {
+    if (typeof zlib.zstdCompressSync !== 'function') throw new Error('当前 Node 运行时不支持 zstd')
+    const level = zlib.constants?.ZSTD_c_compressionLevel
+    const pack = (value) =>
+      typeof level === 'number'
+        ? zlib.zstdCompressSync(Buffer.from(value, 'utf8'), { params: { [level]: 3 } })
+        : zlib.zstdCompressSync(Buffer.from(value, 'utf8'))
+    buffer = Buffer.concat([
+      pack(live.headerLine + '\n'),
+      pack(finalEvents.map((event) => JSON.stringify(event)).join('\n') + '\n'),
+    ])
+  } else {
+    buffer = Buffer.from(plaintext, 'utf8')
   }
 
   const tempPath = `${target}.restore-${randomUUID().slice(0, 8)}`
@@ -1196,10 +1411,30 @@ async function restoreMessages(ctx, sessionId, backup) {
   const check = decodeLogBuffer(await fsp.readFile(tempPath), targetCompressed)
   const lines = check.split('\n').filter((line) => line.trim().length > 0)
   JSON.parse(lines[0])
+  if (lines.length !== finalEvents.length + 1) throw new Error('恢复校验失败，原日志未改动')
   await fsp.rename(tempPath, target)
   await removeProjection(sessionId)
+  if (rebuiltLive !== null && liveSession !== undefined) {
+    liveSession.log = rebuiltLive.log
+    liveSession.surfaceManager = rebuiltLive.surfaceManager
+    liveSession.header = rebuiltLive.header
+    liveSession.eventsSnapshot = undefined
+    liveSession.firstLiveSeq = rebuiltLive.firstLiveSeq
+    liveSession.firstLifecycleSeq = rebuiltLive.firstLifecycleSeq
+    liveSession.inheritedEventCount = rebuiltLive.inheritedEventCount
+    clearSessionProjectionCaches(ctx, liveSession)
+    syncAgentTurnCounter(liveAgent, finalEvents)
+  }
+  const persistence = service(ctx, 'sessionPersistence')
+  const oldHandle = persistence?.tracker?.writers?.get?.(sessionId)
+  if (oldHandle !== undefined && typeof oldHandle.close === 'function') {
+    await oldHandle.close().catch((error) => warn('undo persistence handle close failed', sessionId, textOf(error)))
+  }
+  if (typeof persistence?.open === 'function') {
+    await persistence.open(sessionId, 'write').catch((error) => warn('undo persistence reopen failed', sessionId, textOf(error)))
+  }
   await fsp.unlink(file).catch(() => undefined)
-  return { sessionId, restoredFrom: name, events: lines.length - 1 }
+  return { sessionId, restoredFrom: name, events: finalEvents.length }
 }
 
 async function compressLogText(text) {
