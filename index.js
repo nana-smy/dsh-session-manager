@@ -1042,6 +1042,9 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
   const liveAgents = service(ctx, 'agents')
   const liveSession = liveSessions?.get?.(sessionId)
   const liveAgent = liveAgents?.get?.(sessionId)
+  if (liveAgent?.phase?.kind === 'running') {
+    throw new Error('当前会话正在生成回复，请等本轮结束后再删除消息')
+  }
   if (liveSession !== undefined) await liveSessions.flush(liveSession).catch(() => undefined)
   // Re-read after the flush: it may have appended the final drain.
   const liveLog = await readSessionLog(sessionId)
@@ -1384,6 +1387,9 @@ async function restoreMessages(ctx, sessionId, backup) {
   const liveAgents = service(ctx, 'agents')
   const liveSession = liveSessions?.get?.(sessionId)
   const liveAgent = liveAgents?.get?.(sessionId)
+  if (liveAgent?.phase?.kind === 'running') {
+    throw new Error('当前会话正在生成回复，请等本轮结束后再撤销')
+  }
   if (liveSession !== undefined) await liveSessions.flush(liveSession).catch(() => undefined)
   const live = await readSessionLog(sessionId).catch(() => undefined)
   const target = live?.log
