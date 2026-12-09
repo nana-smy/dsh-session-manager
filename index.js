@@ -89,7 +89,7 @@ const sessionsRoot = () => path.join(dshHome(), 'sessions')
 const trashRoot = () => path.join(dshHome(), 'storages', 'session-manager', 'trash')
 const backupRoot = () => path.join(dshHome(), 'storages', 'session-manager', 'backups')
 const UNDO_WINDOW_MS = 5 * 60 * 1000
-const BACKUP_NAME = /^[A-Za-z0-9_-]+\.\d{14}\.jsonl(\.zstd)?$/
+const BACKUP_NAME = /^[A-Za-z0-9_-]+\.\d{14,17}\.jsonl(\.zstd)?$/
 
 /**
  * Delete backups that are past the five minute undo window. The restore route
@@ -106,7 +106,9 @@ async function pruneExpiredBackups(now = Date.now()) {
   }
   let removed = 0
   for (const name of entries) {
-    if (!BACKUP_NAME.test(name)) continue
+    const isUndoMeta = name.endsWith('.undo.json')
+    const backupName = isUndoMeta ? name.slice(0, -'.undo.json'.length) : name
+    if (!BACKUP_NAME.test(backupName)) continue
     const file = path.join(backupRoot(), name)
     let stat
     try {
@@ -1186,7 +1188,10 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
   const backupDir = backupRoot()
   await fsp.mkdir(backupDir, { recursive: true })
   await pruneExpiredBackups().catch(() => undefined)
-  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+  // Millisecond precision: two deletes in the same second must not share a
+  // backup path, otherwise the second copy silently overwrites the first and
+  // "撤销" restores the wrong state.
+  const stamp = new Date().toISOString().replace(/\D/g, '').slice(0, 17)
   const backupName = `${sessionId}.${stamp}${liveLog.compressed ? '.jsonl.zstd' : '.jsonl'}`
   await fsp.copyFile(liveLog.log, path.join(backupDir, backupName))
 
@@ -1362,7 +1367,7 @@ async function deleteMessages(ctx, sessionId, selected, selectedParts) {
  */
 async function restoreMessages(ctx, sessionId, backup) {
   const name = path.basename(String(backup || ''))
-  if (!new RegExp(`^${SAFE_ID.source.slice(1, -1)}\\.\\d{14}\\.jsonl(\\.zstd)?$`).test(name)) {
+  if (!new RegExp(`^${SAFE_ID.source.slice(1, -1)}\\.\\d{14,17}\\.jsonl(\\.zstd)?$`).test(name)) {
     throw new Error('无效的消息备份文件名')
   }
   if (!name.startsWith(`${sessionId}.`)) throw new Error('备份不属于这个会话')
@@ -1370,6 +1375,7 @@ async function restoreMessages(ctx, sessionId, backup) {
   const stat = await fsp.stat(file)
   if (Date.now() - stat.mtimeMs > UNDO_WINDOW_MS) {
     await fsp.unlink(file).catch(() => undefined)
+    await fsp.unlink(`${file}.undo.json`).catch(() => undefined)
     throw new Error('备份已超过 5 分钟，撤销已失效')
   }
 
@@ -1446,6 +1452,9 @@ async function restoreMessages(ctx, sessionId, backup) {
     liveSession.firstLiveSeq = rebuiltLive.firstLiveSeq
     liveSession.firstLifecycleSeq = rebuiltLive.firstLifecycleSeq
     liveSession.inheritedEventCount = rebuiltLive.inheritedEventCount
+    liveSession.derived = []
+    liveSession.derivedNodes = 0
+    liveSession.derivedGeneration = -1
     clearSessionProjectionCaches(ctx, liveSession)
     syncAgentTurnCounter(liveAgent, finalEvents)
     rebuildAgentContextViews(liveAgent, liveSession)
@@ -1459,6 +1468,7 @@ async function restoreMessages(ctx, sessionId, backup) {
     await persistence.open(sessionId, 'write').catch((error) => warn('undo persistence reopen failed', sessionId, textOf(error)))
   }
   await fsp.unlink(file).catch(() => undefined)
+  await fsp.unlink(`${file}.undo.json`).catch(() => undefined)
   return { sessionId, restoredFrom: name, events: finalEvents.length }
 }
 
