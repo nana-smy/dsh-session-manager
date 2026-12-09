@@ -59,23 +59,23 @@ DSH 0.2.x 原生的会话菜单只有 置顶 / 重命名 / 分叉 / 复制 ID / 
 - 当前会话原地重写日志：**会话 ID、标题和侧栏位置都不变**，不会新建分支，也不会把原会话丢进回收站；原日志自动备份，删除后 Toast 可「撤销」
 - 宿主先停掉 live 会话、备份日志、过滤掉选中的消息事件并重排 seq，再清投影缓存；前端重载同一会话，统计与正文一起刷新，不用切走页面
 
-![行内勾选](docs/verified-inline-mode.png)
+![行内勾选](https://raw.githubusercontent.com/nana-smy/dsh-session-manager/main/docs/verified-inline-mode.png)
 
 深色主题与选中态：
 
-![深色勾选](docs/verified-inline-dark.png)
+![深色勾选](https://raw.githubusercontent.com/nana-smy/dsh-session-manager/main/docs/verified-inline-dark.png)
 
 应用内确认层（不再用系统 confirm）：
 
-![应用内确认](docs/verified-confirm-modal.png)
+![应用内确认](https://raw.githubusercontent.com/nana-smy/dsh-session-manager/main/docs/verified-confirm-modal.png)
 
 只删第一条提问、保留同轮回复（同一会话、标题和 ID 不变）：
 
-![单条删除提问](docs/verified-single-user.png)
+![单条删除提问](https://raw.githubusercontent.com/nana-smy/dsh-session-manager/main/docs/verified-single-user.png)
 
 只删第一条回复、保留同轮提问（刷新页面后结果不变）：
 
-![单条删除回复](docs/verified-single-assistant.png)
+![单条删除回复](https://raw.githubusercontent.com/nana-smy/dsh-session-manager/main/docs/verified-single-assistant.png)
 
 ## 安装
 
@@ -150,6 +150,7 @@ POST /messages/export {sessionId, turns}   导出 Markdown
 - 宿主端加载成功，`GET /__dsh-session-manager/list` 返回 `{"ok":true,"rows":[],"trashCount":0}`；
 - 客户端包出现在启动清单里（`dsh-session-manager/client.js`），浏览器加载 200、无 console 报错；
 - **设置 → 会话管理** 面板正常渲染，见 `docs/verified-settings-panel.png`；
+- 0.1.29 发布包瘦身：不再把 4MB 的历史验证截图塞进 npm 包，README 中的截图改为指向 GitHub 原图，安装包只剩运行代码、语言包和图标。
 - 0.1.28 收尾发布前回归，修复三类隐蔽问题。第一，Host 校验原先用 `127.` 字符串前缀，`127.attacker.example` 这类解析到本机的域名可以绕过；现在只接受完整的点分四段 loopback 地址，`127.attacker.example` 与 `127.0.0.1.attacker.example` 都返回 403。所有变更请求还额外要求 `x-dsh-session-manager: 1` 自定义头，跨站表单无法携带，形成 Host、Fetch Metadata、自定义头三层防护。第二，删除后的轮次重编号原本递归改写所有名为 `turn` 的字段，会篡改工具返回 JSON 里恰好同名的普通数据；现在只改事件顶层结构字段，`tool/result.meta` 等不透明载荷保持原样。第三，删除/撤销后写回的标题投影补齐了侧栏排序用的 `sessionListMetadata.lastPromptAt`，游标从“事件数量”改为“末事件 seq”，避免缓存越过日志尾部；种子会话还会按 `session/end-seed` 的新位置重算继承切割。真实页面验证：UI 删除首轮后标题仍在、侧栏时间不倒退；`127.attacker.example` 与缺少自定义头的 POST 均 403。
 - 0.1.27 修复两个发布级问题：一是插件的 HTTP 路由只检查 `Sec-Fetch-Site`，没有校验 `Host`，`Host: evil.example` 仍能读取列表甚至删除消息，存在 DNS rebinding 风险；现在只接受 loopback、`localhost`、`::1` 或 DSH 实际绑定地址，其他 Host 返回「拒绝非本机 Host 请求」。二是删除消息会同时清掉标题投影缓存，导致会话在侧栏从真实标题变成工作区名「demo」，直到下一轮才恢复；现在重写后写回一个仅含标题的最小投影，删除首轮立即仍显示原标题，页面也能正常加载和继续发送。
 - 0.1.26 增加会话级互斥：同一会话的删除/撤销同时只允许一个执行，第二个请求返回「同一会话正在执行另一个删除或撤销操作，请稍后再试」。此前两个并发删除会同时读旧日志，一个成功、另一个报 `Cannot read properties of null (reading 'close')`；更危险的是按旧轮次索引提交第二个请求会误删别的轮。真实页面同时发两个删除验证：一个成功、一个被明确拒绝，最终只剩 A/C/D，轮次 1/2/3 正常。
