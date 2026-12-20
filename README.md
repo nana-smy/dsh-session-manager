@@ -194,6 +194,15 @@ npm test           # 26 项：宿主路由/重写/恢复/客户端渲染与交�
 - 会话 ID 必须是文件系统安全的形式（`[A-Za-z0-9][A-Za-z0-9._:@~-]*`），DSH 生成的 ID 都满足。
 - 备份目录不会自动清理，长期使用请偶尔手动清空 `~/.dsh/storages/session-manager/backups/`。
 
+## 许可证
+
+以 **GNU Affero General Public License v3.0 或其更新版本（AGPL-3.0-or-later）** 发布，全文见 [LICENSE](LICENSE)。
+
+- 可自由使用、修改、再分发，包括商业用途。
+- 分发修改版，或把它作为网络服务对外提供时，必须以 AGPL 公开完整对应源码，并保留版权与许可证声明。
+- AGPL 第 13 条：通过计算机网络提供本插件服务时，使用方有权获取对应源码——本仓库即源码出处。
+- 不提供任何担保。
+
 ## English
 
 A DSH (DeepSeek Harness) plugin that brings Doubao-Work-style conversation handling to DSH: delete conversations for real (into a 30-day recycle bin that can restore them), and batch-manage messages inside one conversation.
@@ -204,3 +213,5 @@ A DSH (DeepSeek Harness) plugin that brings Doubao-Work-style conversation handl
 - Multi-frame zstd is split by the `28 B5 2F FD` magic before decompression — decompressing the whole buffer would silently return only the first batch.
 
 Install: `dsh plugin --profile web add dsh-session-manager` (or a local path), then restart `dsh web` and open Settings → 会话管理.
+
+License: AGPL-3.0-or-later (see [LICENSE](LICENSE)). Redistributing a modified version, or serving it over a network, requires publishing the complete corresponding source under the same license.
