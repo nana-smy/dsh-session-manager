@@ -36,8 +36,16 @@ import path from 'node:path'
 import * as zlib from 'node:zlib'
 
 export const name = 'dsh-session-manager'
-/** Only the two services this surface cannot work without are hard deps. */
-export const inject = ['webServer', 'sessionPersistence']
+/**
+ * `sessionPersistence` is the only hard dependency. `webServer` must NOT be
+ * listed here: a profile whose bundles omit `@deepseek-ai/dsh-web-app` never
+ * provides it, and a hard dependency then leaves this whole plugin `pending`
+ * forever — no route, no UI, and only one easily-missed startup warning, which
+ * looks exactly like "installed but nothing happened". Resolving it at runtime
+ * lets the plugin activate, report the reason out loud, and still mount as soon
+ * as the service appears (bundle order is not guaranteed).
+ */
+export const inject = ['sessionPersistence']
 
 const ROUTE_PREFIX = '/__dsh-session-manager'
 const MAX_BODY_BYTES = 1024 * 1024
@@ -1849,7 +1857,6 @@ async function handleRoute(ctx, request) {
  * ------------------------------------------------------------------------- */
 
 export function apply(ctx) {
-  const webServer = service(ctx, 'webServer')
   // `connection` is mounted after this plugin during DSH boot. Resolve it per
   // request instead of caching an undefined value at apply time; otherwise LAN
   // and reverse-proxy requests always fall into the fail-closed 403 branch.
@@ -1866,7 +1873,7 @@ export function apply(ctx) {
     callback()
   }
 
-  if (webServer !== undefined && typeof webServer.register === 'function') {
+  const mountRoutes = (webServer) =>
     register(() =>
       webServer.register({
         kind: 'prefix',
@@ -1935,8 +1942,49 @@ export function apply(ctx) {
         },
       }),
     )
+
+  const webServer = service(ctx, 'webServer')
+  const routeTimers = []
+  if (webServer !== undefined && typeof webServer.register === 'function') {
+    mountRoutes(webServer)
   } else {
-    warn('webServer unavailable; session-manager surface not registered')
+    // Bundles load in arbitrary order, so a healthy web profile can reach this
+    // point before `webServer` exists. Probe quietly and only complain if it is
+    // still missing after five seconds — that is the real "wrong profile" case,
+    // and the message has to explain it, because otherwise the install looks
+    // like it silently did nothing.
+    let attempts = 0
+    let warned = false
+    const probe = () => {
+      attempts += 1
+      const server = service(ctx, 'webServer')
+      if (server !== undefined && typeof server.register === 'function') {
+        mountRoutes(server)
+        if (warned) warn('webServer 延迟就绪，会话管理路由已挂载')
+        return
+      }
+      if (attempts === 20) {
+        warned = true
+        warn(
+          'webServer 服务未提供：当前 profile 可能不是 web 端（dsh.profile.bundles 里缺 '
+          + '@deepseek-ai/dsh-web-app）。设置 → 会话管理 不会出现，HTTP 路由也不会注册。',
+        )
+      }
+      if (attempts >= 240) return
+      const next = setTimeout(probe, 250)
+      next?.unref?.()
+      routeTimers.push(next)
+    }
+    const first = setTimeout(probe, 250)
+    first?.unref?.()
+    routeTimers.push(first)
+    if (typeof ctx.effect === 'function') {
+      try {
+        ctx.effect(() => () => {
+          for (const timer of routeTimers) clearTimeout(timer)
+        })
+      } catch { /* best effort */ }
+    }
   }
 
   // Trash expiry: once shortly after boot, then hourly.
