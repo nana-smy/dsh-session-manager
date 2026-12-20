@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-manager",
-  "version": "0.1.32",
+  "version": "0.1.33",
   "description": "DeepSeek Harness 插件：像豆包工作一样删除会话（30 天回收站），并在对话里逐条管理消息——单条删除、应用内确认、多选复制与 Markdown 导出、原会话原地重写。",
   "keywords": [
     "deepseek",
@@ -25,7 +25,8 @@
     "locale",
     "icon.svg",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "doctor.mjs"
   ],
   "icon": "icon.svg",
   "license": "AGPL-3.0-or-later",
@@ -42,7 +43,8 @@
     }
   },
   "scripts": {
-    "test": "node --test test/host.test.mjs test/client.test.mjs test/client-flow.test.mjs"
+    "test": "node --test test/host.test.mjs test/client.test.mjs test/client-flow.test.mjs",
+    "doctor": "node doctor.mjs"
   },
   "devDependencies": {
     "react": "^18.3.1",
