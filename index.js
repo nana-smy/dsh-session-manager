@@ -30,24 +30,92 @@
  * write-behind buffer can never resurrect the deleted events.
  */
 import { randomUUID } from 'node:crypto'
-import { promises as fsp } from 'node:fs'
+import { existsSync, promises as fsp, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import * as zlib from 'node:zlib'
 
 export const name = 'dsh-session-manager'
 /**
- * `sessionPersistence` is the only hard dependency. `webServer` must NOT be
- * listed here: a profile whose bundles omit `@deepseek-ai/dsh-web-app` never
- * provides it, and a hard dependency then leaves this whole plugin `pending`
- * forever — no route, no UI, and only one easily-missed startup warning, which
- * looks exactly like "installed but nothing happened". Resolving it at runtime
- * lets the plugin activate, report the reason out loud, and still mount as soon
- * as the service appears (bundle order is not guaranteed).
+ * No hard injections on purpose. `dsh plugin add` only appends a name to
+ * `dsh.profile.bundles`, so which services a profile provides is not known up
+ * front: without `@deepseek-ai/dsh-web-app` there is no `webServer`, and older
+ * builds may name the session store differently. Declaring any of them as a
+ * hard dependency leaves the whole plugin `pending`, which makes a correct
+ * install look completely dead — that is the failure users report. Everything
+ * is resolved at call time instead, and the missing piece is named in the log.
  */
-export const inject = ['sessionPersistence']
+export const inject = []
 
 const ROUTE_PREFIX = '/__dsh-session-manager'
+
+const WEB_APP_BUNDLE = '@deepseek-ai/dsh-web-app'
+
+/** Keep in sync with package.json; printed at activation so a log proves mount. */
+const VERSION = '0.1.33'
+
+/** Best-effort DSH version of the host that loaded us (pnpm paths are deep). */
+function dshVersion() {
+  try {
+    let dir = path.dirname(fileURLToPath(import.meta.url))
+    for (let i = 0; i < 16; i += 1) {
+      const candidate = path.join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
+      if (existsSync(candidate)) return JSON.parse(readFileSync(candidate, 'utf8')).version ?? 'unknown'
+      const up = path.dirname(dir)
+      if (up === dir) break
+      dir = up
+    }
+  } catch { /* diagnostics only */ }
+  return 'unknown'
+}
+
+/**
+ * Which profile are we installed into, and what does its bundle list say?
+ * `dsh plugin add` only appends a name to `dsh.profile.bundles`, so that list —
+ * not module resolvability — decides whether `webServer` can ever exist: the
+ * web app package is usually present in the host's own node_modules while the
+ * profile still does not load it.
+ */
+function profileInfo() {
+  const root = path.join(dshHome(), 'profiles')
+  const selfDir = realDir(path.dirname(fileURLToPath(import.meta.url)))
+  let names = []
+  try {
+    names = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name)
+  } catch {
+    return undefined
+  }
+  const candidates = []
+  for (const entry of names) {
+    const pluginDir = path.join(root, entry, 'node_modules', name)
+    if (!existsSync(path.join(pluginDir, 'package.json'))) continue
+    let bundles = []
+    try {
+      const manifest = JSON.parse(readFileSync(path.join(root, entry, 'package.json'), 'utf8'))
+      bundles = manifest?.dsh?.profile?.bundles ?? []
+    } catch { /* treat as unreadable */ }
+    candidates.push({ name: entry, bundles, exact: realDir(pluginDir) === selfDir })
+  }
+  return candidates.find((entry) => entry.exact) ?? candidates[0]
+}
+
+/** Real path, so pnpm symlinks in different profiles do not look identical. */
+function realDir(target) {
+  try {
+    return realpathSync(target)
+  } catch {
+    return target
+  }
+}
+
+/** Which services this profile actually exposes, for the log line and /health. */
+function servicesOf(ctx) {
+  const keys = ['webServer', 'sessionPersistence', 'sessions', 'agents', 'workspaceRegistry', 'sessionProjections', 'tokenMeter', 'connection', 'contextMenus', 'slots']
+  const found = {}
+  for (const key of keys) found[key] = service(ctx, key) !== undefined
+  return found
+}
 const MAX_BODY_BYTES = 1024 * 1024
 const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
 /** Skip the recycle bin and wipe the artifacts outright. */
@@ -1753,7 +1821,28 @@ async function handleRoute(ctx, request) {
     return json(200, {
       ok: true,
       name,
+      version: VERSION,
+      dsh: dshVersion(),
+      services: servicesOf(ctx),
       operations: ['list', 'trash', 'messages', 'delete', 'archive', 'pin', 'restore', 'purge'],
+    })
+  }
+  if (method === 'GET' && route === `${ROUTE_PREFIX}/health`) {
+    const services = servicesOf(ctx)
+    return json(200, {
+      ok: true,
+      name,
+      version: VERSION,
+      dsh: dshVersion(),
+      node: process.version,
+      dshHome: dshHome(),
+      services,
+      ready: services.webServer === true && services.sessionPersistence === true,
+      hint: services.webServer !== true
+        ? 'webServer 未提供：当前 profile 缺 @deepseek-ai/dsh-web-app，设置面板不会出现'
+        : (services.sessionPersistence !== true
+          ? 'sessionPersistence 未提供：DSH 版本可能与该插件所需的服务名不一致'
+          : ''),
     })
   }
   if (method === 'GET' && route === `${ROUTE_PREFIX}/list`) {
@@ -1944,31 +2033,44 @@ export function apply(ctx) {
     )
 
   const webServer = service(ctx, 'webServer')
+  const mounted = webServer !== undefined && typeof webServer.register === 'function'
+  const info = profileInfo()
+  const webBundled = info === undefined || info.bundles.includes(WEB_APP_BUNDLE)
+  const services = servicesOf(ctx)
+  const flag = (key) => (services[key] ? 'on' : 'off')
+
+  // One line, always, whatever the profile looks like. Its presence alone
+  // proves the plugin code ran — which is what every "installed but nothing
+  // happened" report is really asking.
+  warn(
+    `v${VERSION} · DSH ${dshVersion()} · Node ${process.version} · `
+    + `webServer=${flag('webServer')} sessionPersistence=${flag('sessionPersistence')} `
+    + `· ${mounted ? '路由已挂载' : (webBundled ? '等待 webServer' : '路由未挂载')}`,
+  )
+
   const routeTimers = []
-  if (webServer !== undefined && typeof webServer.register === 'function') {
+  if (mounted) {
     mountRoutes(webServer)
+  } else if (!webBundled) {
+    // Definite: this profile's bundle list has no web app, so `webServer` can
+    // never appear. Say so now, synchronously — such a profile blocks the host
+    // event loop, so a delayed warning would never be printed at all.
+    warn(
+      `profile "${info?.name ?? '?'}" 的 dsh.profile.bundles 缺 ${WEB_APP_BUNDLE}：不会有 webServer 服务，`
+      + '设置 → 会话管理 不会出现、HTTP 路由也不会注册。把插件装进 web profile'
+      + '（dsh plugin --profile web add <tgz>），或运行 node node_modules/dsh-session-manager/doctor.mjs 自检。',
+    )
   } else {
-    // Bundles load in arbitrary order, so a healthy web profile can reach this
-    // point before `webServer` exists. Probe quietly and only complain if it is
-    // still missing after five seconds — that is the real "wrong profile" case,
-    // and the message has to explain it, because otherwise the install looks
-    // like it silently did nothing.
+    // A healthy web profile can reach this point before the web app bundle has
+    // registered its service, so probe quietly and mount as soon as it appears.
     let attempts = 0
-    let warned = false
     const probe = () => {
       attempts += 1
       const server = service(ctx, 'webServer')
       if (server !== undefined && typeof server.register === 'function') {
         mountRoutes(server)
-        if (warned) warn('webServer 延迟就绪，会话管理路由已挂载')
+        warn('webServer 延迟就绪，会话管理路由已挂载')
         return
-      }
-      if (attempts === 20) {
-        warned = true
-        warn(
-          'webServer 服务未提供：当前 profile 可能不是 web 端（dsh.profile.bundles 里缺 '
-          + '@deepseek-ai/dsh-web-app）。设置 → 会话管理 不会出现，HTTP 路由也不会注册。',
-        )
       }
       if (attempts >= 240) return
       const next = setTimeout(probe, 250)
@@ -1978,13 +2080,13 @@ export function apply(ctx) {
     const first = setTimeout(probe, 250)
     first?.unref?.()
     routeTimers.push(first)
-    if (typeof ctx.effect === 'function') {
-      try {
-        ctx.effect(() => () => {
-          for (const timer of routeTimers) clearTimeout(timer)
-        })
-      } catch { /* best effort */ }
-    }
+  }
+  if (routeTimers.length > 0 && typeof ctx.effect === 'function') {
+    try {
+      ctx.effect(() => () => {
+        for (const timer of routeTimers) clearTimeout(timer)
+      })
+    } catch { /* best effort */ }
   }
 
   // Trash expiry: once shortly after boot, then hourly.
