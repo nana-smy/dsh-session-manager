@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-manager",
-  "version": "0.1.30",
+  "version": "0.1.31",
   "description": "DeepSeek Harness 插件：像豆包工作一样删除会话（30 天回收站），并在对话里逐条管理消息——单条删除、应用内确认、多选复制与 Markdown 导出、原会话原地重写。",
   "keywords": [
     "deepseek",
@@ -24,10 +24,11 @@
     "cordis.patch.yml",
     "locale",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "icon": "icon.svg",
-  "license": "MIT",
+  "license": "AGPL-3.0-or-later",
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
@@ -46,5 +47,13 @@
   "devDependencies": {
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nana-smy/dsh-session-manager.git"
+  },
+  "homepage": "https://github.com/nana-smy/dsh-session-manager#readme",
+  "bugs": {
+    "url": "https://github.com/nana-smy/dsh-session-manager/issues"
   }
 }
