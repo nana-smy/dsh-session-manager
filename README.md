@@ -138,11 +138,28 @@ POST /messages/export {sessionId, turns}   导出 Markdown
 
 ## 兼容性
 
-- 需要 DSH Web 端（`dsh.client.platform: web`），插件依赖 `webServer`、`sessionPersistence`；`workspaceRegistry`、`sessions` 为软依赖，缺了会降级（归档/置顶按钮报明确错误，删会话照样能挪目录）。
+- 需要 DSH Web 端（`dsh.client.platform: web`）。硬依赖只有 `sessionPersistence`；`webServer`、`workspaceRegistry`、`sessions` 都是软依赖：缺 `webServer` 时插件仍会激活并每隔 250ms 探测一次（最多 60 秒），一旦 web 端挂载就把路由补上；异常 profile 会在 5 秒后打印一条中文告警说明原因，而不是静默不出现。缺 `workspaceRegistry`/`sessions` 会降级（归档/置顶按钮报明确错误，删会话照样能挪目录）。
 - 宿主端 Node 需要带 zstd（Node ≥ 22.15）。不支持的运行环境里会话管理仍可用，消息视图会明确报「当前 Node 运行时不支持 zstd」。
 - 行菜单走 `contextMenus` 服务（`inject: ['slots','contextMenus']`）。0.1.4 及以前只声明了 `slots`，`ctx.contextMenus` 取不到、菜单项静默没注册，表现就是「装了没功能」；0.1.5 已修。
 - 会话正在跑时不建议重写消息：插件会先停掉该会话再改，改完下次打开就是新内容。
 - 局域网直连：`dsh web --host <局域网 IP>`；插件会自动走 DSH 登录 Cookie，未登录返回 401。反向代理：额外加 `--trusted-host <代理域名或 host:port>`，并保留原始 `Host`、携带 `X-Forwarded-*` 头。
+
+## 安装后不生效？先看这四步
+
+插件装进 profile 后，是否出现在 **设置 → 会话管理**，取决于下面四件事，任何一件不满足都会「装了像没装」：
+
+1. **装到了哪个 profile。** `dsh plugin --profile <名字> add dsh-session-manager-<版本>.tgz` 只作用于该 profile。检查 `$DSH_HOME/profiles/<名字>/package.json` 里 `dsh.profile.bundles` 是否包含 `dsh-session-manager`。
+2. **这个 profile 有没有 web 端。** `bundles` 里必须有 `@deepseek-ai/dsh-web-app`；只有 `@deepseek-ai/dsh-base` 的 profile（例如自建的精简 profile）里没有 `webServer` 服务，插件的 HTTP 路由和设置面板都无处可挂。0.1.31 及以前这种情况会让整个插件停在 `pending (waiting for service: webServer)`，启动日志只有一行 `1 entry did not activate`，看起来完全没反应；0.1.32 起改为 5 秒后打印明确的中文告警。
+3. **重启宿主。** 插件是进程内插件，`dsh plugin add` 之后必须重启 `dsh web`（并在浏览器里刷新一次页面），热插拔不生效。
+4. **版本对不对。** 你自己装的是哪个 tgz？`node -e "console.log(require('./node_modules/dsh-session-manager/package.json').version)"`（在 profile 目录里执行）。
+
+最省事的自检：重启后看启动日志里有没有 `did not activate` 或 `pending (waiting for service: …)`；没有的话，再执行
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8127/__dsh-session-manager/list
+```
+
+返回 `200` 说明宿主端已挂载，问题只剩浏览器缓存；返回 `403` 是被 Host / 同源校验拦下（用 `localhost`/`127.0.0.1` 访问，别用别的别名）；连不上说明路由没注册。想确认插件是否被加载，也可以在启动时看有没有 `[session-manager]` 开头的日志。
 
 ## 实测验证
 
@@ -152,6 +169,7 @@ POST /messages/export {sessionId, turns}   导出 Markdown
 - 客户端包出现在启动清单里（`dsh-session-manager/client.js`），浏览器加载 200、无 console 报错；
 - **设置 → 会话管理** 面板正常渲染，见 `docs/verified-settings-panel.png`；
 - 0.1.30 发布前真实回归补三处发布阻断问题。第一，fork 会话的继承切割改为取最后一个 `data.inherited === true` 的 `session/end-seed`，不再被父会话普通 `{}` 标记误导；删除继承轮后标题保留、继续发送正常。第二，删除 fork 后新增的 live 轮会同时带走 `request/header`，而 Agent 的 `requestHeaderLogged` 仍是 true，下一轮 `requestProposal(undefined)` 直接报 `Cannot read properties of undefined (reading 'adapterDefaults')`；现在重绑时同步重置 Session 的 header/context/toolHistory fold 缓存，并按新日志重新设置该标志。真实页面删 live 轮后立即发送已通过。第三，局域网/反代请求原先用 `Host` 判断是否本机，远端伪造 `Host: 127.0.0.1` 可绕过登录拿到会话列表；现在用真实 socket 地址判定，并且 `connection` 服务改为每个请求惰性获取（它在插件 apply 之后才挂载，缓存 undefined 会让所有远程请求 403）。真实 `--host 9.96.116.11` + Nginx 反代验证：局域网带 Cookie 200、伪造 Host 无 Cookie 401、反代带 Cookie 200、无 Cookie 401。
+- 0.1.32 修复「装上了却完全没反应」这一类最容易被当成安装失败的故障。根因是 `inject` 里把 `webServer` 当硬依赖：`dsh plugin add` 只把插件追加到 profile 的 `dsh.profile.bundles`，而精简 profile 里没有 `@deepseek-ai/dsh-web-app`，于是 `webServer` 永远不出现，整条插件 fiber 停在 `pending (waiting for service: webServer)`，路由不注册、设置面板不出现，宿主只在启动时打一行 `1 entry did not activate`。现在 `inject` 只剩 `['sessionPersistence']`，`webServer` 改为运行时解析：已存在就立即挂载；不存在则每 250ms 探测（最多 60 秒，`ctx.effect` 负责清理定时器），超过 5 秒仍未就绪才打印中文告警点名「当前 profile 可能不是 web 端（缺 @deepseek-ai/dsh-web-app）」，之后补挂成功再打印「webServer 延迟就绪」。真实回归：无 web-app 的 profile 启动后能看到该告警且不再 pending；正常 web profile 启动日志干净无告警、`/__dsh-session-manager/list` 200。
 - 0.1.29 发布包瘦身：不再把 4MB 的历史验证截图塞进 npm 包，README 中的截图改为指向 GitHub 原图，安装包只剩运行代码、语言包和图标。
 - 0.1.28 收尾发布前回归，修复三类隐蔽问题。第一，Host 校验原先用 `127.` 字符串前缀，`127.attacker.example` 这类解析到本机的域名可以绕过；现在只接受完整的点分四段 loopback 地址，`127.attacker.example` 与 `127.0.0.1.attacker.example` 都返回 403。所有变更请求还额外要求 `x-dsh-session-manager: 1` 自定义头，跨站表单无法携带，形成 Host、Fetch Metadata、自定义头三层防护。第二，删除后的轮次重编号原本递归改写所有名为 `turn` 的字段，会篡改工具返回 JSON 里恰好同名的普通数据；现在只改事件顶层结构字段，`tool/result.meta` 等不透明载荷保持原样。第三，删除/撤销后写回的标题投影补齐了侧栏排序用的 `sessionListMetadata.lastPromptAt`，游标从“事件数量”改为“末事件 seq”，避免缓存越过日志尾部；种子会话还会按 `session/end-seed` 的新位置重算继承切割。真实页面验证：UI 删除首轮后标题仍在、侧栏时间不倒退；`127.attacker.example` 与缺少自定义头的 POST 均 403。
 - 0.1.27 修复两个发布级问题：一是插件的 HTTP 路由只检查 `Sec-Fetch-Site`，没有校验 `Host`，`Host: evil.example` 仍能读取列表甚至删除消息，存在 DNS rebinding 风险；现在只接受 loopback、`localhost`、`::1` 或 DSH 实际绑定地址，其他 Host 返回「拒绝非本机 Host 请求」。二是删除消息会同时清掉标题投影缓存，导致会话在侧栏从真实标题变成工作区名「demo」，直到下一轮才恢复；现在重写后写回一个仅含标题的最小投影，删除首轮立即仍显示原标题，页面也能正常加载和继续发送。
