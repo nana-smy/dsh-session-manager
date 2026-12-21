@@ -53,7 +53,7 @@ const ROUTE_PREFIX = '/__dsh-session-manager'
 const WEB_APP_BUNDLE = '@deepseek-ai/dsh-web-app'
 
 /** Keep in sync with package.json; printed at activation so a log proves mount. */
-const VERSION = '0.1.33'
+const VERSION = '0.1.34'
 
 /** Best-effort DSH version of the host that loaded us (pnpm paths are deep). */
 function dshVersion() {
@@ -165,7 +165,11 @@ const sessionsRoot = () => path.join(dshHome(), 'sessions')
 const trashRoot = () => path.join(dshHome(), 'storages', 'session-manager', 'trash')
 const backupRoot = () => path.join(dshHome(), 'storages', 'session-manager', 'backups')
 const UNDO_WINDOW_MS = 5 * 60 * 1000
-const BACKUP_NAME = /^[A-Za-z0-9_-]+\.\d{14,17}\.jsonl(\.zstd)?$/
+// Built from SAFE_ID so a backup written for ANY acceptable session id is also
+// recognised by the pruner. A stricter pattern here silently keeps backups of
+// ids containing `.`/`:`/`@`/`~` forever, while the restore path (which uses
+// SAFE_ID) still accepts them.
+const BACKUP_NAME = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._:@~-]{0,199}\.\d{14,17}\.jsonl(\.zstd)?$`)
 
 /**
  * One mutating transaction per session at a time. Two overlapping deletes
@@ -409,7 +413,6 @@ async function indexSessionDirs() {
       if (!entry.isDirectory()) continue
       const full = path.join(sessionsRoot(), group.name, entry.name)
       if (!map.has(entry.name)) map.set(entry.name, full)
-      if (SAFE_ID.test(entry.name)) map.set(entry.name, full)
     }
   }
   return map
@@ -914,17 +917,43 @@ async function deleteSession(ctx, sessionId) {
     workspaceId: workspace?.id,
     dirs: [],
   }
+  // A session can resolve to more than one directory (same id under several
+  // cwd groups). Writing meta.json only after every move succeeded meant that a
+  // failure on the second move left the first payload in the trash with no
+  // meta.json: invisible to the recycle bin and gone from the session list.
+  // Record the entry first, append after each successful move, and roll the
+  // already-moved payloads back if any move fails.
   await fsp.mkdir(target, { recursive: true })
+  const metaFile = path.join(target, 'meta.json')
+  await fsp.writeFile(metaFile, JSON.stringify(meta, null, 2), 'utf8')
   for (const [index, dir] of dirs.entries()) {
     const payload = path.join(target, `payload-${index}`)
     try {
       await movePath(dir, payload)
-      meta.dirs.push({ payload: `payload-${index}`, original: dir })
     } catch (error) {
+      const stranded = []
+      for (const moved of [...meta.dirs].reverse()) {
+        const payloadPath = path.join(target, moved.payload)
+        try {
+          await movePath(payloadPath, moved.original)
+        } catch {
+          // Keep the entry (and its meta.json) so the payload stays visible in
+          // the recycle bin and can be restored; wiping the folder here would
+          // destroy the only copy.
+          stranded.push(moved.payload)
+        }
+      }
+      if (stranded.length === 0) await fsp.rm(target, { recursive: true, force: true }).catch(() => undefined)
+      else {
+        meta.dirs = meta.dirs.filter((entry) => stranded.includes(entry.payload))
+        await fsp.writeFile(metaFile, JSON.stringify(meta, null, 2), 'utf8').catch(() => undefined)
+        warn('delete rolled back partially; kept in trash', sessionId, stranded.join(','))
+      }
       throw new Error(`会话数据仍被占用，请切到别的对话后重试：${textOf(error)}`)
     }
+    meta.dirs.push({ payload: `payload-${index}`, original: dir })
+    await fsp.writeFile(metaFile, JSON.stringify(meta, null, 2), 'utf8')
   }
-  await fsp.writeFile(path.join(target, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8')
   await removeProjection(sessionId)
   await detachAccounting(ctx, sessionId)
   announceRemoval(ctx, sessionId)
@@ -960,10 +989,24 @@ async function restoreTrash(ctx, trashId) {
   const dir = path.join(trashRoot(), trashId)
   const meta = JSON.parse(await fsp.readFile(path.join(dir, 'meta.json'), 'utf8'))
   if (!SAFE_ID.test(meta.id)) throw new Error('回收站条目损坏')
+  // meta.json is a plain file under DSH_HOME; never let a hand-edited or
+  // corrupted entry move a directory outside the sessions root or the trash.
+  const sessionsBase = path.resolve(sessionsRoot())
   for (const entry of meta.dirs ?? []) {
+    if (typeof entry?.payload !== 'string' || !/^payload-\d+$/.test(entry.payload)) {
+      throw new Error(`回收站条目损坏：非法的 payload 名 ${String(entry?.payload)}`)
+    }
+    if (typeof entry?.original !== 'string') throw new Error('回收站条目损坏：缺少原始目录')
+    const original = path.resolve(entry.original)
+    if (original !== sessionsBase && !original.startsWith(sessionsBase + path.sep)) {
+      throw new Error('回收站条目损坏：原始目录不在 sessions 目录内')
+    }
     const payload = path.join(dir, entry.payload)
     if (!(await isDirectory(payload))) continue
-    await movePath(payload, entry.original)
+    if (await isDirectory(original)) {
+      throw new Error(`原目录已存在，无法恢复（${original}）。请先处理同名会话后再试`)
+    }
+    await movePath(payload, original)
   }
   if (meta.projection !== undefined) {
     try {
@@ -1546,6 +1589,10 @@ async function deleteMessagesLocked(ctx, sessionId, selected, selectedParts) {
     await fsp.rm(tempPath, { force: true })
     throw new Error('重写校验失败，已保留原日志')
   }
+  // The undo guard must exist before the live log changes: if the process dies
+  // between the rename and this write, a later undo would find no postSeq and
+  // could overwrite messages that arrived after the delete.
+  await fsp.writeFile(path.join(backupDir, `${backupName}.undo.json`), JSON.stringify({ postSeq: finalEvents.length }), 'utf8').catch(() => undefined)
   await fsp.rename(tempPath, liveLog.log)
   await removeProjection(sessionId)
   await writeTitleProjection(sessionId, titleEvent?.data?.title, Math.max(0, finalEvents.length - 1), liveLog.header, inheritedCut(finalEvents, liveSession?.inheritedEventCount, liveLog.header?.isSeeded), lastPromptAt)
@@ -1595,7 +1642,6 @@ async function deleteMessagesLocked(ctx, sessionId, selected, selectedParts) {
   if (typeof persistence?.open === 'function') {
     await persistence.open(sessionId, 'write').catch((error) => warn('persistence reopen failed', sessionId, textOf(error)))
   }
-  await fsp.writeFile(path.join(backupDir, `${backupName}.undo.json`), JSON.stringify({ postSeq: finalEvents.length }), 'utf8').catch(() => undefined)
   return {
     sessionId,
     removedTurns: [...new Set([...targets, ...wholeTurns])],
@@ -1787,13 +1833,19 @@ function readBody(request) {
 const idsOf = (payload) => {
   const ids = payload?.ids ?? payload?.sessionIds
   if (!Array.isArray(ids)) throw new Error('缺少会话 ID 列表')
-  return ids.filter((id) => typeof id === 'string' && SAFE_ID.test(id))
+  const valid = ids.filter((id) => typeof id === 'string' && SAFE_ID.test(id))
+  // Filtering every entry away and answering `ok: true, failed: 0` would tell
+  // the UI the batch succeeded while nothing happened.
+  if (ids.length > 0 && valid.length === 0) throw new Error('会话 ID 列表里没有合法的 ID')
+  return valid
 }
 
 const turnsOf = (payload) => {
   const turns = payload?.turns
   if (!Array.isArray(turns)) throw new Error('缺少轮次列表')
-  return [...new Set(turns.filter((index) => Number.isInteger(index) && index >= 0))].sort((a, b) => a - b)
+  const valid = turns.filter((index) => Number.isInteger(index) && index >= 0)
+  if (turns.length > 0 && valid.length === 0) throw new Error('轮次列表里没有合法的轮次')
+  return [...new Set(valid)].sort((a, b) => a - b)
 }
 
 const messagesOf = (payload) => {
@@ -1854,7 +1906,13 @@ async function handleRoute(ctx, request) {
   if (method === 'GET' && route === `${ROUTE_PREFIX}/messages`) {
     const sessionId = url.searchParams.get('sessionId') ?? url.searchParams.get('id')
     if (sessionId === null || !SAFE_ID.test(sessionId)) return fail(400, '缺少合法的会话 ID')
-    return json(200, { ok: true, ...(await messageDigest(ctx, sessionId)) })
+    try {
+      return json(200, { ok: true, ...(await messageDigest(ctx, sessionId)) })
+    } catch (error) {
+      // A missing or unreadable log is the client's problem to show, not a
+      // server fault; the outer handler would otherwise label it 500.
+      return fail(404, textOf(error))
+    }
   }
   if (method !== 'POST') return fail(404, '未知的接口')
 
