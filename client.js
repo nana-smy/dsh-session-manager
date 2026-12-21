@@ -1462,7 +1462,7 @@ window.__ModuleLoader__.load({
         setDetail({ loading: true, sessionId: row.id, title: row.title, turns: [], selection: new Set(), totalEvents: 0 })
         try {
           const data = await api(`messages?sessionId=${encodeURIComponent(row.id)}`)
-          setDetail({ ...data, loading: false, selection: new Set(), setSelection: undefined })
+          setDetail({ ...data, loading: false, selection: new Set() })
         } catch (exception) {
           setDetail(null)
           setError(exception.message)
@@ -2051,9 +2051,12 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
       else kick()
     }
     return {
-      // Hard dep is the slot registry only; the locale service is soft so the
-      // panel still mounts in a profile that does not ship translations.
-      inject: ['slots', 'contextMenus', 'sessions'],
+      // The slot registry is the only hard dependency. `contextMenus` and
+      // `sessions` are read through optional access below, so a profile that
+      // ships neither still gets the Settings panel instead of leaving the
+      // whole client half `pending` — the same install-looks-dead failure the
+      // host half had when it declared `webServer` as a hard injection.
+      inject: ['slots'],
       apply(ctx) {
         const track = (register) => {
           if (typeof ctx.effect === 'function') {
@@ -2160,7 +2163,7 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
               downloadText(data.filename, data.markdown)
               say(translate('导出完成'), true)
             } catch (error) {
-              say(translate('删除失败：{msg}').replace('{msg}', reason(error)))
+              say(translate('导出失败：{msg}').replace('{msg}', reason(error)))
             }
           }
 
