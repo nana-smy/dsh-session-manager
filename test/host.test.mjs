@@ -43,12 +43,12 @@ function frame(lines) {
   return zstdCompressSync(Buffer.from(`${lines.join('\n')}\n`, 'utf8'))
 }
 
-async function writeSession({ id = SESSION_ID, cwd = CWD, eventList = events, frames = 3 } = {}) {
+async function writeSession({ id = SESSION_ID, cwd = CWD, eventList = events, frames = 3, headerOverrides = {} } = {}) {
   const project = manager.__test__.projectKey(cwd)
   const dir = path.join(home, 'sessions', project, manager.__test__.encodeSegment(id))
   await fsp.mkdir(dir, { recursive: true })
   const log = path.join(dir, 'session.v4.jsonl.zstd')
-  const headerLine = JSON.stringify(id === SESSION_ID ? header : { ...header, id })
+  const headerLine = JSON.stringify({ ...header, ...(id === SESSION_ID ? {} : { id }), ...headerOverrides })
   const perFrame = Math.ceil(eventList.length / frames)
   const chunks = [frame([headerLine])]
   for (let index = 0; index < eventList.length; index += perFrame) {
@@ -74,6 +74,42 @@ before(async () => {
 
 after(async () => {
   await fsp.rm(home, { recursive: true, force: true })
+})
+
+test('Host fence accepts loopback and rejects prefixed attacker domains', () => {
+  const allowed = manager.__test__.hostAllowed
+  assert.equal(allowed('127.0.0.1', '127.0.0.1'), true)
+  assert.equal(allowed('127.0.0.1:8127', '127.0.0.1'), true)
+  assert.equal(allowed('localhost:8127', '127.0.0.1'), true)
+  assert.equal(allowed('[::1]:8127', '127.0.0.1'), true)
+  // A DNS-rebinding domain may legally begin with 127; only a full dotted
+  // loopback quad is an address. A userinfo-shaped authority must not smuggle
+  // a loopback host either.
+  assert.equal(allowed('127.attacker.example', '127.0.0.1'), false)
+  assert.equal(allowed('127.0.0.1.attacker.example', '127.0.0.1'), false)
+  assert.equal(allowed('evil.example', '127.0.0.1'), false)
+  assert.equal(allowed('evil.example@127.0.0.1', '127.0.0.1'), false)
+  assert.equal(allowed('127.0.0.1:99999', '127.0.0.1'), false)
+  assert.equal(allowed('127.0.0.1', '127.0.0.1'), true)
+})
+
+test('fork inherited cut tracks the tagged marker, not an ancestor resume marker', () => {
+  const cut = manager.__test__.inheritedCut
+  const events = [
+    { type: 'turn/start', data: { turn: 0 } },
+    { type: 'session/end-seed', data: {} },
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'session/end-seed', data: { inherited: true } },
+    { type: 'turn/start', data: { turn: 2 } },
+  ]
+  assert.equal(cut(events, 0, true), 3)
+  assert.equal(cut(events, 0, false), 0)
+  assert.equal(cut([], 7, true), 7)
+  // The final inherited marker wins if a copied ancestor also had one.
+  assert.equal(cut([
+    { type: 'session/end-seed', data: { inherited: true } },
+    { type: 'session/end-seed', data: { inherited: true } },
+  ], 0, true), 1)
 })
 
 test('path escapes match the JSONL backend shape', () => {
@@ -156,6 +192,14 @@ test('deleting a turn rewrites, renumbers and keeps a backup', async () => {
   const turns = manager.__test__.foldTurns(log.events)
   assert.equal(turns.size, 1)
   assert.equal(turns.get(0).assistant.join(''), '第一轮的回答')
+
+  // The rebuilt projection must not point one seq past the last folded event:
+  // a cache cursor at finalEvents.length would skip the next appended event.
+  const cache = JSON.parse(await fsp.readFile(
+    path.join(home, 'storages', 'session_projcache', 'sessions', `${SESSION_ID}.json`),
+    'utf8',
+  ))
+  assert.equal(cache.record.rows.sessionListMetadata.seq, 3)
 })
 
 test('deleting only the assistant side keeps the user bubble and turn', async () => {
@@ -173,6 +217,33 @@ test('deleting only the assistant side keeps the user bubble and turn', async ()
   assert.equal(turns.get(1).toolCalls, 0)
   assert.equal(log.events[0].seq, 0)
   assert.deepEqual(log.events.map((event) => event.seq), log.events.map((_, index) => index))
+})
+
+
+test('turn renumbering never rewrites arbitrary tool payload keys named turn', async () => {
+  const id = 'session-toolmeta-0001'
+  const eventList = [
+    { seq: 0, time: 1765000001000, type: 'turn/start', data: { turn: 0 } },
+    { seq: 1, time: 1765000002000, type: 'user/message', data: { turn: 0, content: [{ type: 'text', text: '第一轮的问题' }] } },
+    { seq: 2, time: 1765000003000, type: 'assistant/message', data: { turn: 0, content: [{ type: 'text', text: '第一轮的回答' }] } },
+    { seq: 3, time: 1765000004000, type: 'turn/end', data: { turn: 0 } },
+    { seq: 4, time: 1765000005000, type: 'turn/start', data: { turn: 1 } },
+    { seq: 5, time: 1765000006000, type: 'user/message', data: { turn: 1, content: [{ type: 'text', text: '删掉的问题' }] } },
+    { seq: 6, time: 1765000007000, type: 'assistant/message', data: { turn: 1, content: [{ type: 'text', text: '删掉的回答' }] } },
+    { seq: 7, time: 1765000008000, type: 'turn/end', data: { turn: 1 } },
+    { seq: 8, time: 1765000009000, type: 'turn/start', data: { turn: 2 } },
+    { seq: 9, time: 1765000010000, type: 'user/message', data: { turn: 2, content: [{ type: 'text', text: '保留的问题' }] } },
+    { seq: 10, time: 1765000011000, type: 'tool/call', data: { turn: 2, name: 'demo', callId: 'c1', arguments: '{}' } },
+    { seq: 11, time: 1765000012000, type: 'tool/result', data: { turn: 2, callId: 'c1', content: 'ok', meta: { turn: 2, turnNumber: 2, nested: { turn: 2 } } } },
+    { seq: 12, time: 1765000013000, type: 'assistant/message', data: { turn: 2, content: [{ type: 'text', text: '保留的回答' }] } },
+    { seq: 13, time: 1765000014000, type: 'turn/end', data: { turn: 2 } },
+  ]
+  await writeSession({ id, eventList })
+  await manager.__test__.deleteMessages({}, id, [1])
+  const log = await manager.__test__.readSessionLog(id)
+  const result = log.events.find((event) => event.type === 'tool/result')
+  assert.equal(result.data.turn, 1, 'structural turn is renumbered')
+  assert.deepEqual(result.data.meta, { turn: 2, turnNumber: 2, nested: { turn: 2 } }, 'opaque tool meta is untouched')
 })
 
 test('deleting only the user side removes the whole turn', async () => {
@@ -303,6 +374,144 @@ test('the HTTP surface answers list and rejects unknown routes', async () => {
   assert.equal(badDelete.body.results.length, 0)
 })
 
+test('deleting an inherited fork turn rebinds the live Session with its marker index', async () => {
+  const id = 'session-fork-0001'
+  const forkEvents = [
+    { seq: 0, time: 1765000020000, type: 'turn/start', data: { turn: 0 } },
+    { seq: 1, time: 1765000020100, type: 'user/message', data: { turn: 0, content: [{ type: 'text', text: '父会话问题' }] } },
+    { seq: 2, time: 1765000020200, type: 'assistant/message', data: { turn: 0, content: [{ type: 'text', text: '父会话回答' }] } },
+    { seq: 3, time: 1765000020300, type: 'turn/end', data: { turn: 0 } },
+    { seq: 4, time: 1765000020400, type: 'session/end-seed', data: {} },
+    { seq: 5, time: 1765000020500, type: 'turn/start', data: { turn: 1 } },
+    { seq: 6, time: 1765000020600, type: 'user/message', data: { turn: 1, content: [{ type: 'text', text: 'fork 后问题' }] } },
+    { seq: 7, time: 1765000020700, type: 'assistant/message', data: { turn: 1, content: [{ type: 'text', text: 'fork 后回答' }] } },
+    { seq: 8, time: 1765000020800, type: 'turn/end', data: { turn: 1 } },
+    { seq: 9, time: 1765000020900, type: 'session/end-seed', data: { inherited: true } },
+    { seq: 10, time: 1765000021000, type: 'turn/start', data: { turn: 2 } },
+    { seq: 11, time: 1765000021100, type: 'user/message', data: { turn: 2, content: [{ type: 'text', text: 'fork 第二轮问题' }] } },
+    { seq: 12, time: 1765000021200, type: 'assistant/message', data: { turn: 2, content: [{ type: 'text', text: 'fork 第二轮回答' }] } },
+    { seq: 13, time: 1765000021300, type: 'turn/end', data: { turn: 2 } },
+  ]
+  await writeSession({ id, eventList: forkEvents, headerOverrides: { isSeeded: true } })
+
+  const cuts = []
+  const fakeAgent = { phase: { kind: 'idle', lastTurn: 2 }, requestHeaderLogged: true }
+  const fakeSession = {
+    header: { ...header, id, isSeeded: true },
+    inheritedEventCount: 9,
+    surface: { contentGeneration: 1 },
+    surfaceManager: { projections: [] },
+    // The live Session kept a header fold from before the deleted turn.
+    headerFold: { config: { provider: 'mock', model: 'mock' } },
+    headerFoldSeq: 14,
+    requestHeader() { return this.headerFold },
+  }
+  fakeSession.constructor = class {
+    static create(_id, seed, sessionHeader, inheritedEventCount) {
+      cuts.push(inheritedEventCount)
+      return {
+        log: seed,
+        header: sessionHeader,
+        inheritedEventCount,
+        surfaceManager: { projections: [] },
+        surface: { contentGeneration: 1 },
+        firstLiveSeq: seed.length,
+        firstLifecycleSeq: inheritedEventCount,
+        headerFold: undefined,
+        headerFoldSeq: 0,
+        contextFold: undefined,
+        contextFoldSeq: 0,
+        toolHistoryProjection: undefined,
+        toolHistorySeq: 0,
+      }
+    }
+  }
+  const ctx = {
+    get: (key) => {
+      if (key === 'sessions') return { get: () => fakeSession, flush: async () => {} }
+      if (key === 'agents') return { get: () => fakeAgent }
+      return undefined
+    },
+    emit() {},
+  }
+
+  await manager.__test__.deleteMessages(ctx, id, [0])
+  // Parent turn 0 disappears; the ordinary marker stays and the tagged
+  // marker moves from index 9 to 5.
+  assert.deepEqual(cuts, [5])
+  assert.equal(fakeSession.inheritedEventCount, 5)
+  assert.equal(manager.__test__.inheritedCut(fakeSession.log, 0, true), 5)
+  // The rebuilt log has no request/header event, so the stale fold must not
+  // survive. The loop's logged-header flag has to drop with it or the next
+  // turn calls requestProposal(undefined) and crashes on adapterDefaults.
+  assert.equal(fakeSession.headerFold, undefined)
+  assert.equal(fakeSession.headerFoldSeq, 0)
+  assert.equal(fakeAgent.requestHeaderLogged, false)
+})
+
+
+test('LAN and reverse-proxy requests require DSH Connection admission', async () => {
+  const invoke = async (host, extraHeaders = {}, rejection, remoteAddress = '127.0.0.1') => {
+    const registered = []
+    const ctx = {
+      effect: (callback) => callback(),
+      get: (key) => {
+        if (key === 'webServer') {
+          return {
+            host: '127.0.0.1',
+            register: (route) => {
+              registered.push(route)
+              return () => {}
+            },
+          }
+        }
+        if (key === 'connection' && rejection !== 'absent') {
+          return { requestRejection: () => rejection }
+        }
+        return undefined
+      },
+      emit() {},
+    }
+    manager.apply(ctx)
+    const response = {
+      status: 0,
+      body: '',
+      writeHead(status) { this.status = status },
+      end(body) { this.body = String(body ?? '') },
+    }
+    await registered[0].handler(
+      {
+        method: 'GET',
+        url: '/__dsh-session-manager/list',
+        headers: { host, ...extraHeaders },
+        socket: { remoteAddress },
+      },
+      response,
+    )
+    return { status: response.status, body: response.body }
+  }
+
+  // Loopback without forwarding headers keeps the local no-cookie fast path.
+  assert.equal((await invoke('127.0.0.1:8127', {}, 'absent')).status, 200)
+  // A remote socket must never borrow that fast path by forging Host.
+  assert.equal((await invoke('127.0.0.1:8127', {}, 403, '192.168.1.9')).status, 403)
+  assert.equal((await invoke('127.0.0.1:8127', {}, undefined, '192.168.1.9')).status, 200)
+  // A real proxy hop arrives over loopback but carries forwarded headers;
+  // it must not inherit the local no-cookie fast path.
+  assert.equal((await invoke('127.0.0.1:8127', { 'x-forwarded-host': 'dsh.example.com' }, 'absent')).status, 403)
+  // LAN / proxy host + authenticated DSH session.
+  assert.equal((await invoke('dsh.example.com', {}, undefined)).status, 200)
+  assert.equal((await invoke('192.168.1.5:8127', {}, undefined)).status, 200)
+  // No cookie or a rejected Host/Origin never reaches the plugin.
+  assert.equal((await invoke('192.168.1.5:8127', {}, 401)).status, 401)
+  assert.equal((await invoke('evil.example', {}, 403)).status, 403)
+  // A malformed Connection service must fail closed.
+  const missing = await invoke('192.168.1.5:8127', {}, 'absent')
+  assert.equal(missing.status, 403)
+  assert.match(missing.body, /非可信/)
+})
+
+
 test('deleting turns drops delivery markers instead of leaving dangling throughSeq', async () => {
   const deliveryEvents = [
     { seq: 0, time: 1765000001000, type: 'turn/start', data: { turn: 0 } },
@@ -357,4 +566,116 @@ test('deleting a compacted message invalidates that summary; undo restores it', 
   await manager.__test__.restoreMessages({ emit() {} }, id, removed.backup)
   const undone = await manager.__test__.readSessionLog(id)
   assert.ok(undone.events.some((event) => event.type === 'compaction/summary'))
+})
+
+/* ------------------------------------------------------------------------- *
+ * 0.1.34 audit regressions.
+ * ------------------------------------------------------------------------- */
+
+const post = (url, payload) => manager.__test__.handleRoute(
+  { emit() {} },
+  new Request(`http://dsh.local${url}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-dsh-session-manager': '1' },
+    body: JSON.stringify(payload),
+  }),
+)
+
+test('a batch whose ids are all invalid is rejected, not reported as success', async () => {
+  const response = await post('/__dsh-session-manager/delete', { ids: ['../etc', 'has space', ''] })
+  assert.equal(response.status, 400)
+  const body = await response.json()
+  assert.equal(body.ok, false)
+  assert.match(body.message, /合法/)
+
+  const turns = await post('/__dsh-session-manager/messages/delete', { sessionId: SESSION_ID, turns: [-1, 'x'] })
+  assert.equal(turns.status, 400)
+})
+
+test('an empty valid list still succeeds so a cleared selection is a no-op', async () => {
+  const response = await post('/__dsh-session-manager/delete', { ids: [] })
+  assert.equal(response.status, 200)
+  const body = await response.json()
+  assert.equal(body.ok, true)
+  assert.deepEqual(body.results, [])
+})
+
+test('asking for an unknown session answers 404, not 500', async () => {
+  const response = await manager.__test__.handleRoute(
+    { emit() {} },
+    new Request('http://dsh.local/__dsh-session-manager/messages?sessionId=session-does-not-exist'),
+  )
+  assert.equal(response.status, 404)
+  const body = await response.json()
+  assert.equal(body.ok, false)
+})
+
+test('health reports version and the services this host provides', async () => {
+  const response = await manager.__test__.handleRoute(
+    { emit() {}, get: (key) => (key === 'webServer' ? {} : undefined) },
+    new Request('http://dsh.local/__dsh-session-manager/health'),
+  )
+  assert.equal(response.status, 200)
+  const body = await response.json()
+  assert.equal(typeof body.version, 'string')
+  assert.equal(body.services.webServer, true)
+  assert.equal(body.services.sessionPersistence, false)
+  assert.equal(body.ready, false)
+  assert.match(body.hint, /sessionPersistence/)
+})
+
+test('a trash entry whose original directory escapes sessions is refused', async () => {
+  const trashId = 'escape-test-0001'
+  const dir = path.join(home, 'storages', 'session-manager', 'trash', trashId)
+  await fsp.mkdir(path.join(dir, 'payload-0'), { recursive: true })
+  await fsp.writeFile(
+    path.join(dir, 'meta.json'),
+    JSON.stringify({ id: SESSION_ID, deletedAt: Date.now(), dirs: [{ payload: 'payload-0', original: path.join(home, 'outside') }] }),
+    'utf8',
+  )
+  await assert.rejects(() => manager.__test__.restoreTrash({ emit() {} }, trashId), /不在 sessions 目录内/)
+  assert.equal(await fsp.stat(path.join(home, 'outside')).then(() => true, () => false), false)
+
+  // A payload name that is not one of ours is refused as well.
+  await fsp.writeFile(
+    path.join(dir, 'meta.json'),
+    JSON.stringify({ id: SESSION_ID, deletedAt: Date.now(), dirs: [{ payload: '../../x', original: path.join(home, 'sessions', 'g', 's') }] }),
+    'utf8',
+  )
+  await assert.rejects(() => manager.__test__.restoreTrash({ emit() {} }, trashId), /非法的 payload 名/)
+})
+
+test('restore refuses to overwrite an existing session directory', async () => {
+  const original = await writeSession({ id: 'session-restore-exists' })
+  const removed = await manager.__test__.deleteSession({ emit() {} }, 'session-restore-exists')
+  assert.equal(removed.trashed, true)
+  await writeSession({ id: 'session-restore-exists' })
+  await assert.rejects(
+    () => manager.__test__.restoreTrash({ emit() {} }, removed.trashId),
+    /原目录已存在/,
+  )
+  assert.equal(await fsp.stat(original.dir).then(() => true, () => false), true)
+})
+
+test('a delete that fails partway rolls every moved payload back', async () => {
+  const id = 'session-multidir-0001'
+  const first = await writeSession({ id, cwd: '/home/user/project-a' })
+  const second = await writeSession({ id, cwd: '/home/user/project-b' })
+  assert.notEqual(first.dir, second.dir)
+
+  const realRename = fsp.rename
+  fsp.rename = async (from, to) => {
+    if (String(to).endsWith('payload-1')) throw Object.assign(new Error('EBUSY: busy'), { code: 'EBUSY' })
+    return realRename(from, to)
+  }
+  try {
+    await assert.rejects(() => manager.__test__.deleteSession({ emit() {} }, id), /仍被占用/)
+  } finally {
+    fsp.rename = realRename
+  }
+  // Both directories are back where they were, and nothing is stranded in trash.
+  assert.equal(await fsp.stat(first.dir).then(() => true, () => false), true, 'first payload rolled back')
+  assert.equal(await fsp.stat(second.dir).then(() => true, () => false), true, 'second was never moved')
+  const trash = await manager.__test__.listTrash()
+  assert.equal(trash.some((item) => item.id === id), false, 'no half-written trash entry')
 })
