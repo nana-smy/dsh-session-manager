@@ -35,7 +35,7 @@ test('the client entry registers one Settings section that renders', async () =>
   run(window)
 
   assert.ok(plugin, 'the module loader received a plugin')
-  assert.deepEqual(plugin.inject, ['slots', 'contextMenus', 'sessions'])
+  assert.deepEqual(plugin.inject, ['slots'])
 
   const sections = []
   const menus = []
