@@ -2070,13 +2070,26 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
           register()
         }
 
-        let translate = (key) => key
-        let locale
-        try {
-          locale = ctx.locale
-        } catch {
-          locale = undefined
+        /* Optional services must be read through ctx.get(): on cordis 4 (DSH
+         * 0.3) touching a service that was not declared in `inject` throws
+         * "cannot get property without inject". `ctx.get` returns the
+         * implementation when it is already active and undefined otherwise. */
+        const optionalService = (name, source = ctx) => {
+          try {
+            const found = typeof source.get === 'function' ? source.get(name) : undefined
+            if (found !== undefined) return found
+          } catch {
+            /* not provided yet */
+          }
+          try {
+            return source[name]
+          } catch {
+            return undefined
+          }
         }
+
+        let translate = (key) => key
+        let locale = optionalService('locale')
         if (locale && typeof locale.register === 'function') {
           track(() => locale.register(NAMESPACE, 'en', EN))
           track(() => locale.register(NAMESPACE, 'zh', {}))
@@ -2115,14 +2128,11 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
         /* Per-session context menu — the Doubao-style row menu, not just the
          * Settings panel. DSH 0.2.x ships pin / rename / fork / copy-id /
          * archive there but no delete, so 删除 and 更多 come from us. */
-        let contextMenus
-        try {
-          contextMenus = ctx.contextMenus
-        } catch {
-          contextMenus = undefined
-        }
+        let contextMenus = optionalService('contextMenus')
+        let menuInstalled = false
         const installMenu = (menus) => {
-          if (!menus || typeof menus.register !== 'function') return
+          if (menuInstalled || !menus || typeof menus.register !== 'function') return
+          menuInstalled = true
           const say = (text, success, action) => {
             try {
               menus.notify(text, success === true, action)
@@ -2244,7 +2254,21 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
           )
         }
 
-        installMenu(contextMenus)
+        if (contextMenus !== undefined) {
+          installMenu(contextMenus)
+        } else if (typeof ctx.inject === 'function') {
+          // The menu service can also be provided *after* this plugin applies
+          // (plugin order is not guaranteed). A child fiber declares the
+          // dependency without blocking the Settings panel on profiles that
+          // never ship a context menu service.
+          try {
+            ctx.inject(['contextMenus'], (child) => {
+              installMenu(optionalService('contextMenus', child))
+            })
+          } catch {
+            /* no inject in this client: menu contributions stay off */
+          }
+        }
 
         track(() =>
           ctx.slots.inject('conversation.session.header.actions', () =>
