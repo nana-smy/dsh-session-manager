@@ -101,3 +101,73 @@ test('the client entry registers one Settings section that renders', async () =>
   assert.match(markup, /搜索标题、ID 或路径/)
   assert.ok(markup.length > 800, 'the panel renders its full shell')
 })
+
+test('DSH 0.3 cordis: optional services are read via ctx.get and late contextMenus still installs', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+
+  let plugin
+  const window = {
+    __ModuleLoader__: {
+      load: (definition) => {
+        plugin = definition.factory((name) => {
+          if (name === 'react') return require('react')
+          throw new Error(`unexpected require: ${name}`)
+        })
+      },
+    },
+  }
+  new Function('window', source)(window)
+
+  const sections = []
+  const menus = []
+  const provided = {
+    locale: { register() {}, bind: () => (key) => key },
+  }
+  let pendingInject
+  // Mirrors the cordis 4 context proxy: a service that was NOT declared in
+  // `inject` throws on direct property access, while ctx.get() answers.
+  const base = {
+    effect: (callback) => callback(),
+    get: (name) => provided[name],
+    slots: {
+      inject: (name, callback) => callback(),
+      register: (options, component) => {
+        sections.push({ options, component })
+      },
+    },
+    inject: (deps, callback) => {
+      pendingInject = { deps, callback }
+    },
+  }
+  const ctx = new Proxy(base, {
+    get(target, prop) {
+      if (prop in target) return target[prop]
+      if (prop === 'contextMenus' || prop === 'locale' || prop === 'sessions') {
+        throw new Error(`cannot get property "${String(prop)}" without inject`)
+      }
+      return undefined
+    },
+  })
+
+  plugin.apply(ctx)
+
+  assert.equal(sections.length, 4, 'panel and slots still register without direct service access')
+  const panel = sections.find((section) => section.options.name === 'settings.section')
+  assert.equal(panel.options.label(), '会话管理')
+  assert.equal(menus.length, 0, 'contextMenus is not available yet')
+  assert.ok(pendingInject, 'menu install waits on a child fiber for contextMenus')
+  assert.deepEqual(pendingInject.deps, ['contextMenus'])
+
+  const lateMenus = {
+    register: (input) => {
+      menus.push(input)
+      return () => {}
+    },
+    notify: () => {},
+  }
+  provided.contextMenus = lateMenus
+  pendingInject.callback({ get: (name) => provided[name] })
+  assert.equal(menus.length, 2, 'late contextMenus registers both menus')
+  assert.equal(menus[0].target, 'session')
+  assert.equal(menus[1].target, 'sessionHeader')
+})
