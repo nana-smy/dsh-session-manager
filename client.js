@@ -564,80 +564,10 @@ window.__ModuleLoader__.load({
     const UNDO_STORAGE_KEY = 'dsh-session-manager:undo'
     let inlineUndoNode = null
 
-    function savePersistedUndo(entry) {
-      try { localStorage.setItem(UNDO_STORAGE_KEY, JSON.stringify(entry)) } catch {}
-    }
-
-    function loadPersistedUndo() {
-      try {
-        const raw = localStorage.getItem(UNDO_STORAGE_KEY)
-        if (!raw) return null
-        const entry = JSON.parse(raw)
-        if (!entry || !entry.sessionId || !entry.backup || !Number.isFinite(entry.expiresAt)) {
-          localStorage.removeItem(UNDO_STORAGE_KEY)
-          return null
-        }
-        if (Date.now() >= entry.expiresAt) {
-          localStorage.removeItem(UNDO_STORAGE_KEY)
-          return null
-        }
-        return entry
-      } catch { return null }
-    }
-
     function clearPersistedUndo() {
       try { localStorage.removeItem(UNDO_STORAGE_KEY) } catch {}
     }
 
-    /** Rebuild the undo toast after the post-delete page reload. */
-    function resumePersistedUndo() {
-      if (typeof document === 'undefined') return
-      const entry = loadPersistedUndo()
-      if (!entry) return
-      const node = document.createElement('div')
-      node.className = 'smx-toast smx-inline-toast'
-      node.setAttribute('role', 'status')
-      const body = document.createElement('span')
-      body.className = 'smx-toast-text'
-      body.textContent = entry.message || '已删除消息'
-      const action = document.createElement('button')
-      action.type = 'button'
-      action.className = 'smx-toast-action'
-      action.textContent = '撤销'
-      const closeButton = document.createElement('button')
-      closeButton.type = 'button'
-      closeButton.className = 'smx-toast-close'
-      closeButton.setAttribute('aria-label', '关闭')
-      closeButton.textContent = '×'
-      let closed = false
-      const close = () => {
-        if (closed) return
-        closed = true
-        node.remove()
-      }
-      action.addEventListener('click', async () => {
-        action.disabled = true
-        try {
-          await api('messages/restore', { sessionId: entry.sessionId, backup: entry.backup })
-          clearPersistedUndo()
-          body.textContent = '已撤销删除'
-          setTimeout(() => location.reload(), 500)
-        } catch (exception) {
-          body.textContent = String(exception.message || exception)
-          action.disabled = false
-        }
-      })
-      closeButton.addEventListener('click', close)
-      node.appendChild(body)
-      node.appendChild(action)
-      node.appendChild(closeButton)
-      node.title = '删除后 5 分钟内可撤销'
-      document.body.appendChild(node)
-      setTimeout(() => {
-        clearPersistedUndo()
-        close()
-      }, Math.max(0, entry.expiresAt - Date.now()))
-    }
     function showUndoToast(text, label, run, done) {
       if (typeof document === 'undefined') return
       if (inlineUndoNode !== null) inlineUndoNode.remove()
@@ -849,20 +779,12 @@ window.__ModuleLoader__.load({
                     const data = await deleteMessages(sessionId, parts)
                     const message = translate('已删除 {n} 条消息').replace('{n}', String(parts.length))
                     if (data && data.backup) {
-                      // Persist the backup pointer before reloading: the host
-                      // session/agent entry for this id was disposed so a fresh
-                      // page must reopen it from the rewritten log.
-                      savePersistedUndo({
-                        sessionId,
-                        backup: data.backup,
-                        message,
-                        expiresAt: Date.now() + UNDO_WINDOW_MS,
-                      })
+                      // Refresh happens in place (reloadSessionInPlace): the
+                      // host rebinds the live Session to the rewritten log and
+                      // resync() repaints the transcript without a page reload.
                       showUndoToast(message, translate('撤销'), async () => {
                         await restoreMessages(sessionId, data.backup)
-                        clearPersistedUndo()
                       }, translate('已撤销删除'))
-                      setTimeout(() => location.reload(), 900)
                     } else {
                       say(message)
                     }
@@ -2046,9 +1968,10 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
 `
 
     if (typeof document !== 'undefined') {
-      const kick = () => setTimeout(resumePersistedUndo, 1200)
-      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', kick, { once: true })
-      else kick()
+      // 0.1.40 removed the full page reload after deleting, so the old
+      // localStorage undo pointer can only be a stale leftover from <=0.1.39;
+      // drop it instead of resurrecting a ghost undo toast on boot.
+      clearPersistedUndo()
     }
     return {
       // The slot registry is the only hard dependency. `contextMenus` and
@@ -2352,18 +2275,15 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
                     // Delete in place: the Host flushes the live session, rewrites
                     // its log with the same id/title, and leaves no branch behind.
                     const data = await api('messages/delete', { sessionId, messages })
-                    // Let the selection bar close as soon as the Host confirms;
-                    // reloading the transcript is a background follow-up.
-                    setTimeout(() => {
-                      void reloadSessionInPlace(ctx, sessionId).catch(() => {})
-                    }, 900)
+                    // Repaint immediately: the Host already rebound the live
+                    // Session to the rewritten log, so resync pulls the new
+                    // transcript straight into the current page.
+                    void reloadSessionInPlace(ctx, sessionId).catch(() => {})
                     return data
                   },
                   restoreMessages: async (sessionId, backup) => {
                     const data = await api('messages/restore', { sessionId, backup })
-                    setTimeout(() => {
-                      void reloadSessionInPlace(ctx, sessionId).catch(() => {})
-                    }, 600)
+                    void reloadSessionInPlace(ctx, sessionId).catch(() => {})
                     return data
                   },
                 }),
