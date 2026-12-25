@@ -53,7 +53,7 @@ const ROUTE_PREFIX = '/__dsh-session-manager'
 const WEB_APP_BUNDLE = '@deepseek-ai/dsh-web-app'
 
 /** Keep in sync with package.json; printed at activation so a log proves mount. */
-const VERSION = '0.1.35'
+const VERSION = '0.1.38'
 
 /** Best-effort DSH version of the host that loaded us (pnpm paths are deep). */
 function dshVersion() {
@@ -1275,6 +1275,53 @@ function clearSessionProjectionCaches(ctx, session) {
   try { meter?.states?.delete?.(session) } catch { /* best effort */ }
 }
 
+/**
+ * DSH 0.3 rebind: a Session now owns its events through `session.data`
+ * (SessionData) and is constructed with `Session.fromData(data, { mode })`.
+ * After the log file is rewritten, re-open the persisted data (which yields a
+ * fresh write handle over the new log), rebuild a detached Session over it,
+ * and swap the live Session's fields in place so every existing reference
+ * (Agent, RPC handles, web observers) sees the renumbered transcript. The
+ * restore constructor may append an end-seed marker; flushing the data writes
+ * that marker so the file and memory agree on the next sequence number.
+ * @returns the rebuilt Session, or null when this DSH build has no 0.3 shape.
+ */
+async function rebindLiveSession03(ctx, liveSession, sessionId) {
+  if (liveSession === undefined) return null
+  const sessionData = service(ctx, 'sessionData')
+  const SessionClass = liveSession.constructor
+  if (sessionData === undefined || typeof sessionData.open !== 'function') return null
+  if (SessionClass === undefined || typeof SessionClass.fromData !== 'function') return null
+  const oldData = liveSession.data
+  let data
+  try {
+    data = await sessionData.open(sessionId, { mode: 'write' })
+    const sessions = service(ctx, 'sessions')
+    const projections = liveSession.surfaceManager?.projections ?? sessions?.messageProjections ?? []
+    const rebuilt = SessionClass.fromData(data, { mode: 'restore', projections })
+    await data.flush().catch(() => undefined)
+    liveSession.data = data
+    liveSession.log = rebuilt.log
+    liveSession.surfaceManager = rebuilt.surfaceManager
+    liveSession.header = rebuilt.header
+    liveSession.firstLiveSeq = rebuilt.firstLiveSeq
+    liveSession.firstLifecycleSeq = rebuilt.firstLifecycleSeq
+    liveSession.inheritedEventCount = rebuilt.inheritedEventCount
+    liveSession.eventsSnapshot = undefined
+    liveSession.derived = []
+    liveSession.derivedNodes = 0
+    liveSession.derivedGeneration = -1
+    if (oldData !== undefined && oldData !== data && typeof oldData.close === 'function') {
+      await oldData.close().catch(() => undefined)
+    }
+    return rebuilt
+  } catch (error) {
+    if (data !== undefined && typeof data.close === 'function') await data.close().catch(() => undefined)
+    warn('0.3 live session rebind failed', sessionId, textOf(error))
+    return null
+  }
+}
+
 function renumberTurnData(events) {
   const order = []
   for (const event of events) {
@@ -1639,7 +1686,26 @@ async function deleteMessagesLocked(ctx, sessionId, selected, selectedParts) {
   if (oldHandle !== undefined && typeof oldHandle.close === 'function') {
     await oldHandle.close().catch((error) => warn('old persistence handle close failed', sessionId, textOf(error)))
   }
-  if (typeof persistence?.open === 'function') {
+  let rebound03 = null
+  if (rebuiltLive === null && liveSession !== undefined && liveAgent !== undefined) {
+    rebound03 = await rebindLiveSession03(ctx, liveSession, sessionId)
+    if (rebound03 !== null) {
+      // The 0.3 restore constructor appends an end-seed marker and flush()
+      // writes it to the log. That marker is ours, not a new user message, so
+      // move the undo guard past it or undo would refuse as if the user had
+      // sent something after the delete.
+      await fsp.writeFile(
+        path.join(backupDir, `${backupName}.undo.json`),
+        JSON.stringify({ postSeq: liveSession.log.length }),
+        'utf8',
+      ).catch(() => undefined)
+      try { liveAgent.requestHeaderLogged = liveSession.requestHeader() !== undefined } catch { liveAgent.requestHeaderLogged = false }
+      clearSessionProjectionCaches(ctx, liveSession)
+      syncAgentTurnCounter(liveAgent, liveSession.log)
+      rebuildAgentContextViews(liveAgent, liveSession)
+    }
+  }
+  if (rebound03 === null && typeof persistence?.open === 'function') {
     await persistence.open(sessionId, 'write').catch((error) => warn('persistence reopen failed', sessionId, textOf(error)))
   }
   return {
@@ -1790,12 +1856,22 @@ async function restoreMessagesLocked(ctx, sessionId, backup) {
   if (oldHandle !== undefined && typeof oldHandle.close === 'function') {
     await oldHandle.close().catch((error) => warn('undo persistence handle close failed', sessionId, textOf(error)))
   }
-  if (typeof persistence?.open === 'function') {
+  let rebound03 = null
+  if (rebuiltLive === null && liveSession !== undefined && liveAgent !== undefined) {
+    rebound03 = await rebindLiveSession03(ctx, liveSession, sessionId)
+    if (rebound03 !== null) {
+      try { liveAgent.requestHeaderLogged = liveSession.requestHeader() !== undefined } catch { liveAgent.requestHeaderLogged = false }
+      clearSessionProjectionCaches(ctx, liveSession)
+      syncAgentTurnCounter(liveAgent, liveSession.log)
+      rebuildAgentContextViews(liveAgent, liveSession)
+    }
+  }
+  if (rebound03 === null && typeof persistence?.open === 'function') {
     await persistence.open(sessionId, 'write').catch((error) => warn('undo persistence reopen failed', sessionId, textOf(error)))
   }
   await fsp.unlink(file).catch(() => undefined)
   await fsp.unlink(`${file}.undo.json`).catch(() => undefined)
-  return { sessionId, restoredFrom: name, events: finalEvents.length }
+  return { sessionId, restoredFrom: name, events: liveSession !== undefined ? liveSession.log.length : finalEvents.length }
 }
 
 async function restoreMessages(ctx, sessionId, backup) {
