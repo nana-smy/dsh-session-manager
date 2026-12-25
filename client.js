@@ -350,7 +350,7 @@ window.__ModuleLoader__.load({
         }
         this.patch({ byUserRpc, byAssistant })
       },
-      async enter(sessionId) {
+      async enter(sessionId, preselect) {
         this.patch({
           active: true,
           sessionId,
@@ -362,6 +362,24 @@ window.__ModuleLoader__.load({
           byAssistant: new Map(),
         })
         await this.reload()
+        // Clicking the trash button under one message opens multi-select with
+        // that message already ticked (Doubao web behaviour), instead of
+        // deleting straight away.
+        if (preselect !== undefined) this.selectFor(preselect.messageId, preselect.role)
+      },
+      /** Tick the checkbox that belongs to one concrete message id. */
+      selectFor(messageId, role) {
+        if (typeof messageId !== 'string' || messageId.length === 0) return false
+        const turns = this.detail?.turns || []
+        const turn = turns.find((row) =>
+          role === 'user'
+            ? (row.userMessageIds || []).includes(messageId) || (row.userRpcIds || []).includes(messageId)
+            : (row.assistantMessageIds || []).includes(messageId))
+        if (turn === undefined) return false
+        const next = new Set(this.selection)
+        next.add(`${turn.index}:${role === 'user' ? 'user' : 'assistant'}`)
+        this.patch({ selection: next })
+        return true
       },
       exit() {
         this.patch({ active: false, sessionId: null, detail: null, selection: new Set(), error: '' })
@@ -891,68 +909,16 @@ window.__ModuleLoader__.load({
 
     /**
      * Trash button in the action row under every message (same row as 复制 /
-     * 点赞 / 分支 / 用量). It deletes just that message: assistant replies can
-     * be removed while the prompt survives; removing a user prompt removes its
-     * whole turn, which is the smallest unit DSH's log can drop.
+     * 点赞 / 分支 / 用量). Like Doubao web, clicking it does NOT delete at
+     * once: it switches the conversation into inline multi-select mode with
+     * this message already ticked, so the batch bar's 删除 / 复制 / 导出 act on
+     * it (and the user can tick more messages before confirming).
      */
-    function MessageDeleteAction({ sessionId, messageId, role, translate, ctx }) {
-      const [confirm, setConfirm] = useState(null)
+    function MessageDeleteAction({ sessionId, messageId, role, translate }) {
       if (typeof sessionId !== 'string' || sessionId.length === 0) return null
       if (typeof messageId !== 'string' || messageId.length === 0) return null
-      const isUser = role === 'user'
       const label = translate('删除这条消息')
-      const ask = () => {
-        setConfirm({
-          title: isUser ? '删除这一轮对话？' : '删除这条消息？',
-          body: isUser
-            ? '会删除这一轮的提问和回复（不能只删提问保留回复），会话日志会被重写并保留备份。'
-            : '只删除这条回复，同一轮的提问会保留；会话日志会被重写并保留备份。',
-          danger: true,
-          confirm: '删除',
-          run: async () => {
-            try {
-              const digest = await api(`messages?sessionId=${encodeURIComponent(sessionId)}`)
-              const turn = (digest.turns || []).find((row) =>
-                isUser
-                  ? (row.userMessageIds || []).includes(messageId)
-                  : (row.assistantMessageIds || []).includes(messageId))
-              if (turn === undefined) {
-                throw new Error('找不到这条消息对应的轮次，会话可能已更新，请刷新页面后重试')
-              }
-              const data = await api('messages/delete', {
-                sessionId,
-                messages: [{ turn: turn.index, role }],
-              })
-              setTimeout(() => {
-                if (ctx !== undefined && ctx !== null) {
-                  void reloadSessionInPlace(ctx, sessionId).catch(() => {})
-                }
-              }, 300)
-              const message = isUser ? '已删除这一轮对话' : '已删除这条消息'
-              if (data && data.backup) {
-                showUndoToast(
-                  translate(message),
-                  translate('撤销'),
-                  async () => {
-                    await api('messages/restore', { sessionId, backup: data.backup })
-                    if (ctx !== undefined && ctx !== null) {
-                      await reloadSessionInPlace(ctx, sessionId).catch(() => {})
-                    }
-                  },
-                  translate('已撤销删除'),
-                )
-              } else {
-                showPlainToast(translate(message))
-              }
-            } catch (exception) {
-              showPlainToast(
-                translate('删除失败：{msg}').replace('{msg}', String(exception.message || exception)),
-              )
-            }
-          },
-        })
-      }
-      const button = h(
+      return h(
         'button',
         {
           type: 'button',
@@ -962,17 +928,16 @@ window.__ModuleLoader__.load({
           onClick: (event) => {
             event.preventDefault()
             event.stopPropagation()
-            ask()
+            const preselect = { messageId, role: role === 'user' ? 'user' : 'assistant' }
+            if (inlineStore.active && inlineStore.sessionId === sessionId) {
+              if (!inlineStore.selectFor(messageId, preselect.role)) void inlineStore.enter(sessionId, preselect)
+            } else {
+              void inlineStore.enter(sessionId, preselect)
+            }
           },
         },
         h(TrashIcon),
       )
-      if (confirm === null) return button
-      const dialog = h(ConfirmDialog, { request: confirm, translate, onClose: () => setConfirm(null) })
-      if (createPortal !== null && typeof document !== 'undefined') {
-        return h(React.Fragment, null, button, createPortal(dialog, document.body))
-      }
-      return h(React.Fragment, null, button, dialog)
     }
 
     /* ------------------------------------------------------------------ *
@@ -2348,7 +2313,6 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
                   messageId: props.messageId,
                   role: 'assistant',
                   translate,
-                  ctx,
                 }),
             ),
           ),
@@ -2368,7 +2332,6 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
                   messageId: props.messageId,
                   role: 'user',
                   translate,
-                  ctx,
                 }),
             ),
           ),
