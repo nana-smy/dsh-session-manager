@@ -164,7 +164,9 @@ node node_modules/dsh-session-manager/doctor.mjs
 curl -s http://127.0.0.1:<端口>/__dsh-session-manager/health
 ```
 
-返回里 `ready: true` 表示插件已挂载且服务齐备；`services` 会逐个列出 `webServer`、`sessionPersistence`、`sessions`、`agents` 等是否存在，`hint` 用中文写清缺的是什么。启动日志里还会有一行 `[session-manager] v0.1.34 · DSH <版本> · Node <版本> · webServer=on/off sessionPersistence=on/off · 路由已挂载`——有这行就说明插件代码确实跑起来了；末尾若是「等待 webServer」表示 web 端稍后才挂上，「路由未挂载」则紧跟一条点名 profile 的原因。
+> DSH 0.3 起，web 网关对 loopback 请求也校验登录 Cookie，不带 Cookie 会返回 `401 unauthorized`。先在浏览器登录，再从开发者工具里复制 Cookie，用 `curl -b 'Cookie: <名字>=<值>' …` 访问即可（0.2 及以前 loopback 可直接访问）。
+
+返回里 `ready: true` 表示插件已挂载且服务齐备；`services` 会逐个列出 `webServer`、`sessionPersistence`、`sessions`、`agents` 等是否存在，`hint` 用中文写清缺的是什么。启动日志里还会有一行 `[session-manager] v0.1.35 · DSH <版本> · Node <版本> · webServer=on/off sessionPersistence=on/off · 路由已挂载`——有这行就说明插件代码确实跑起来了；末尾若是「等待 webServer」表示 web 端稍后才挂上，「路由未挂载」则紧跟一条点名 profile 的原因。
 
 ## 安装后不生效？先看这四步
 
@@ -185,7 +187,9 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8127/__dsh-session-man
 
 ## 实测验证
 
-已在真实运行时 `@deepseek-ai/dsh@0.2.2-rc.5` 上装过一遍（临时 `DSH_HOME`，`dsh plugin --profile web add <目录>`）：
+已在真实运行时 `@deepseek-ai/dsh@0.2.2-rc.5` 和 `@deepseek-ai/dsh@0.3.0-rc.5` 上分别装过一遍（临时 `DSH_HOME`，`dsh plugin --profile web add <tgz>`）：
+
+- 0.1.35 适配 DSH 0.3（cordis 4 客户端）。0.3 起客户端服务如果没写进插件的 `inject`，直接访问 `ctx.contextMenus` / `ctx.locale` 会抛 `cannot get property without inject`，而本插件为了「缺服务也能出设置面板」把 `inject` 收敛成只剩 `slots`——结果 0.2 能显示的右键菜单（多选消息 / 删除 / 更多）在 0.3 上静默消失，英文界面也退回中文。现在可选服务统一走 `ctx.get(name)`，`contextMenus` 未就绪时用 `ctx.inject(['contextMenus'], …)` 子 fiber 等它就绪再注册，不阻塞设置面板。真实 `0.3.0-rc.5` 验证：会话列表/回收站、归档/取消归档、单条消息删除与撤销、会话删除与恢复全部通过；侧边栏右键出现「多选消息 / 删除 / 更多」，头部「更多操作」出现「多选消息」，设置面板及其它 slot 正常。新增 1 项 cordis 4 严格模式回归测试，共 34 项。
 
 - 宿主端加载成功，`GET /__dsh-session-manager/list` 返回 `{"ok":true,"rows":[],"trashCount":0}`；
 - 客户端包出现在启动清单里（`dsh-session-manager/client.js`），浏览器加载 200、无 console 报错；
