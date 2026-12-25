@@ -110,6 +110,17 @@ window.__ModuleLoader__.load({
       '已恢复会话': 'Conversation restored',
       '恢复失败': 'Could not restore the conversation',
       '删除选中的消息？': 'Delete the selected messages?',
+      '删除这条消息': 'Delete this message',
+      '删除这条消息？': 'Delete this message?',
+      '删除这一轮对话？': 'Delete this turn?',
+      '只删除这条回复，同一轮的提问会保留；会话日志会被重写并保留备份。':
+        'Only this reply is removed; the prompt of the same turn stays. The log is rewritten and a backup is kept.',
+      '会删除这一轮的提问和回复（不能只删提问保留回复），会话日志会被重写并保留备份。':
+        'This removes the prompt and reply of the turn together (a prompt cannot be removed while keeping its reply). The log is rewritten and a backup is kept.',
+      '已删除这条消息': 'Message deleted',
+      '已删除这一轮对话': 'Turn deleted',
+      '找不到这条消息对应的轮次，会话可能已更新，请刷新页面后重试':
+        'This message is not in the current session digest. Refresh the page and try again.',
       '将删除 {n} 轮消息（提问与回复一起），会话日志会被重写并保留备份。':
         '{n} turn(s) will be removed (question and answer together); the log is rewritten and a backup is kept.',
       '会话数据仍被占用，请先切到别的对话再试。': 'The session is still in use. Switch to another conversation and try again.',
@@ -302,32 +313,6 @@ window.__ModuleLoader__.load({
     }
 
     /* ------------------------------------------------------------------ *
-     * Floating message picker.
-     *
-     * DSH 0.2.2 has no per-message "..." menu and no slot to add one, so the
-     * entry lives in the conversation header menu ("...") and opens this
-     * overlay: the same selection surface as the Settings drawer, over the chat.
-     * ------------------------------------------------------------------ */
-
-    const pickerStore = {
-      value: null,
-      listeners: new Set(),
-      subscribe(listener) {
-        this.listeners.add(listener)
-        return () => {
-          this.listeners.delete(listener)
-        }
-      },
-      get() {
-        return this.value
-      },
-      set(value) {
-        this.value = value
-        for (const listener of [...this.listeners]) listener()
-      },
-    }
-
-    /* ------------------------------------------------------------------ *
      * Inline selection mode (experimental).
      *
      * Instead of a modal drawer, checkboxes grow next to every durable
@@ -512,13 +497,17 @@ window.__ModuleLoader__.load({
         measure()
         document.addEventListener('scroll', schedule, true)
         window.addEventListener('resize', schedule)
-        const flow = document.querySelector('[data-slot="conversation.chat.flow"]') || document.body
         const observer = new MutationObserver(schedule)
-        observer.observe(flow, { childList: true, subtree: true })
+        observer.observe(document.body, { childList: true, subtree: true })
+        // Switching conversations replaces the flow element; a 500ms tick
+        // re-measures after that swap even when no mutation fires on the old
+        // observed node. `measure` only commits when the signature changes.
+        const ticker = window.setInterval(schedule, 500)
         return () => {
           document.removeEventListener('scroll', schedule, true)
           window.removeEventListener('resize', schedule)
           observer.disconnect()
+          window.clearInterval(ticker)
           if (frame !== 0) window.cancelAnimationFrame(frame)
         }
       }, [store.active, store.detail])
@@ -676,6 +665,44 @@ window.__ModuleLoader__.load({
       setTimeout(() => {
         if (!expired) close()
       }, UNDO_WINDOW_MS)
+    }
+
+    let plainToastNode = null
+    /** Short-lived body-level toast (errors and non-undoable confirmations). */
+    function showPlainToast(text) {
+      if (typeof document === 'undefined') return
+      if (plainToastNode !== null) plainToastNode.remove()
+      const node = document.createElement('div')
+      node.className = 'smx-toast smx-inline-toast'
+      node.setAttribute('role', 'status')
+      node.textContent = text
+      document.body.appendChild(node)
+      plainToastNode = node
+      setTimeout(() => {
+        if (plainToastNode === node) plainToastNode = null
+        node.remove()
+      }, 3200)
+    }
+
+    function TrashIcon() {
+      return h(
+        'svg',
+        {
+          width: 16,
+          height: 16,
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.8,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+        },
+        h('path', { d: 'M4 7h16' }),
+        h('path', { d: 'M10 11v6M14 11v6' }),
+        h('path', { d: 'M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12' }),
+        h('path', { d: 'M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3' }),
+      )
     }
 
     function InlineBar({ translate, deleteMessages, restoreMessages }) {
@@ -846,97 +873,6 @@ window.__ModuleLoader__.load({
       return h(React.Fragment, null, rail, body, dialog, toastNode)
     }
 
-    function MessagePicker({ request, translate, ctx }) {
-      const [detail, setDetail] = useState(null)
-      const [error, setError] = useState('')
-      const [toast, setToast] = useState(null)
-      const timer = useRef(null)
-
-      const close = () => pickerStore.set(null)
-      const say = (text, action) => {
-        setToast({ text, action: action || null })
-        if (timer.current !== null) clearTimeout(timer.current)
-        timer.current = setTimeout(() => setToast(null), action ? 8000 : 2600)
-      }
-
-      const load = async () => {
-        setError('')
-        try {
-          const data = await api(`messages?sessionId=${encodeURIComponent(request.sessionId)}`)
-          if (!data.title) {
-            try {
-              const list = await api('list')
-              const row = (list.rows || []).find((entry) => entry && entry.id === request.sessionId)
-              if (row && row.title) data.title = row.title
-            } catch {
-              /* title stays the id */
-            }
-          }
-          setDetail({
-            ...data,
-            loading: false,
-            selection: new Set(),
-            setSelection: (next) => setDetail((current) => (current === null ? null : { ...current, selection: next })),
-          })
-        } catch (exception) {
-          setError(exception.message)
-          setDetail({
-            loading: false,
-            sessionId: request.sessionId,
-            title: request.title || request.sessionId,
-            totalEvents: 0,
-            turns: [],
-            selection: new Set(),
-            setSelection: () => {},
-          })
-        }
-      }
-
-      useEffect(() => {
-        setDetail({ loading: true, sessionId: request.sessionId, title: request.title, turns: [], selection: new Set() })
-        load()
-      }, [request.sessionId])
-
-      useEffect(() => () => {
-        if (timer.current !== null) clearTimeout(timer.current)
-      }, [])
-
-      if (detail === null) return null
-      const content = h(
-        'div',
-        null,
-        h(MessagesDrawer, {
-          detail,
-          translate,
-          onClose: close,
-          onRefresh: load,
-          onSessionChanged: () => {
-            setTimeout(() => {
-              if (ctx) void reloadSessionInPlace(ctx, request.sessionId).catch(() => {})
-            }, 900)
-          },
-          onToast: say,
-        }),
-        error ? h('div', { className: 'smx-error smx-floating-error' }, translate('操作失败：{msg}').replace('{msg}', error)) : null,
-        h(Toast, { text: toast ? toast.text : '', action: toast ? toast.action : null, translate }),
-      )
-      // The input overlay lives inside the composer's transformed container,
-      // so a `position: fixed` child would be clipped to the composer box.
-      // Portal to body when react-dom offers it; otherwise keep the inline
-      // fallback for tests and older clients.
-      if (createPortal !== null && typeof document !== 'undefined') {
-        return createPortal(content, document.body)
-      }
-      return content
-    }
-
-    function MessagePickerHost({ translate, ctx }) {
-      const [request, setRequest] = useState(pickerStore.get())
-      useEffect(() => pickerStore.subscribe(() => setRequest(pickerStore.get())), [])
-      if (request === null) return null
-      return h(MessagePicker, { key: request.sessionId, request, translate, ctx })
-    }
-
     function HeaderSelectButton({ sessionId, translate }) {
       if (typeof sessionId !== 'string' || sessionId.length === 0) return null
       return h(
@@ -949,8 +885,94 @@ window.__ModuleLoader__.load({
             else inlineStore.enter(sessionId)
           },
         },
-        translate('选择消息'),
+        translate('多选消息'),
       )
+    }
+
+    /**
+     * Trash button in the action row under every message (same row as 复制 /
+     * 点赞 / 分支 / 用量). It deletes just that message: assistant replies can
+     * be removed while the prompt survives; removing a user prompt removes its
+     * whole turn, which is the smallest unit DSH's log can drop.
+     */
+    function MessageDeleteAction({ sessionId, messageId, role, translate, ctx }) {
+      const [confirm, setConfirm] = useState(null)
+      if (typeof sessionId !== 'string' || sessionId.length === 0) return null
+      if (typeof messageId !== 'string' || messageId.length === 0) return null
+      const isUser = role === 'user'
+      const label = translate('删除这条消息')
+      const ask = () => {
+        setConfirm({
+          title: isUser ? '删除这一轮对话？' : '删除这条消息？',
+          body: isUser
+            ? '会删除这一轮的提问和回复（不能只删提问保留回复），会话日志会被重写并保留备份。'
+            : '只删除这条回复，同一轮的提问会保留；会话日志会被重写并保留备份。',
+          danger: true,
+          confirm: '删除',
+          run: async () => {
+            try {
+              const digest = await api(`messages?sessionId=${encodeURIComponent(sessionId)}`)
+              const turn = (digest.turns || []).find((row) =>
+                isUser
+                  ? (row.userMessageIds || []).includes(messageId)
+                  : (row.assistantMessageIds || []).includes(messageId))
+              if (turn === undefined) {
+                throw new Error('找不到这条消息对应的轮次，会话可能已更新，请刷新页面后重试')
+              }
+              const data = await api('messages/delete', {
+                sessionId,
+                messages: [{ turn: turn.index, role }],
+              })
+              setTimeout(() => {
+                if (ctx !== undefined && ctx !== null) {
+                  void reloadSessionInPlace(ctx, sessionId).catch(() => {})
+                }
+              }, 300)
+              const message = isUser ? '已删除这一轮对话' : '已删除这条消息'
+              if (data && data.backup) {
+                showUndoToast(
+                  translate(message),
+                  translate('撤销'),
+                  async () => {
+                    await api('messages/restore', { sessionId, backup: data.backup })
+                    if (ctx !== undefined && ctx !== null) {
+                      await reloadSessionInPlace(ctx, sessionId).catch(() => {})
+                    }
+                  },
+                  translate('已撤销删除'),
+                )
+              } else {
+                showPlainToast(translate(message))
+              }
+            } catch (exception) {
+              showPlainToast(
+                translate('删除失败：{msg}').replace('{msg}', String(exception.message || exception)),
+              )
+            }
+          },
+        })
+      }
+      const button = h(
+        'button',
+        {
+          type: 'button',
+          className: 'smx-msgdel',
+          title: label,
+          'aria-label': label,
+          onClick: (event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            ask()
+          },
+        },
+        h(TrashIcon),
+      )
+      if (confirm === null) return button
+      const dialog = h(ConfirmDialog, { request: confirm, translate, onClose: () => setConfirm(null) })
+      if (createPortal !== null && typeof document !== 'undefined') {
+        return h(React.Fragment, null, button, createPortal(dialog, document.body))
+      }
+      return h(React.Fragment, null, button, dialog)
     }
 
     /* ------------------------------------------------------------------ *
@@ -1919,6 +1941,19 @@ window.__ModuleLoader__.load({
   font: inherit; font-size: 12px; cursor: pointer; height: 26px;
 }
 .smx-header-select:hover { background: var(--smx-hover, rgba(31,41,55,.08)); }
+/* Trash button appended to DSH's per-message action row (copy / like / branch). */
+.smx-msgdel {
+  width: 28px; height: 28px; padding: 6px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--dsw-alias-label-tertiary, #81858c);
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer; flex: none; box-sizing: border-box;
+}
+.smx-msgdel:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(31,35,41,.06));
+  color: var(--dsw-alias-state-error-primary, #d83931);
+}
+.smx-msgdel:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary, #4e6bff); outline-offset: 1px; }
+.smx-msgdel svg { width: 16px; height: 16px; display: block; }
 .smx-floating-error {
   position: fixed; left: 50%; top: 18px; transform: translateX(-50%);
   z-index: 1300; max-width: 640px; box-shadow: 0 8px 24px rgba(0,0,0,.18);
@@ -2088,6 +2123,22 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
           }
         }
 
+        /* Open the conversation and switch on inline selection — Doubao web
+         * selects messages right on the chat page, so the sidebar / header
+         * "多选消息" entry must never open a separate picker surface. */
+        const enterInlineSelection = (sessionId) => {
+          if (typeof sessionId !== 'string' || sessionId.length === 0) return
+          try {
+            const workspace = optionalService('uiWorkspace')
+            if (workspace !== undefined && typeof workspace.openSession === 'function') {
+              workspace.openSession(sessionId)
+            }
+          } catch {
+            /* navigation is best-effort; the current page is used */
+          }
+          inlineStore.enter(sessionId)
+        }
+
         let translate = (key) => key
         let locale = optionalService('locale')
         if (locale && typeof locale.register === 'function') {
@@ -2200,7 +2251,7 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
                     id: 'smx.pick',
                     label: translate('多选消息'),
                     icon: { key: 'workspace.copy' },
-                    run: () => pickerStore.set({ sessionId, title }),
+                    run: () => enterInlineSelection(sessionId),
                   },
                   {
                     id: 'smx.delete',
@@ -2246,7 +2297,7 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
                     id: 'smx.pick.header',
                     label: translate('多选消息'),
                     icon: { key: 'workspace.copy' },
-                    run: () => pickerStore.set({ sessionId }),
+                    run: () => enterInlineSelection(sessionId),
                   },
                 ]
               },
@@ -2284,15 +2335,47 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
         )
 
         track(() =>
-          ctx.slots.inject('conversation.input.overlay', () => [
+          ctx.slots.inject('conversation.chat.assistant-actions', () =>
             ctx.slots.register(
               {
-                name: 'conversation.input.overlay',
-                id: 'dsh-session-manager.picker',
-                order: 50,
+                name: 'conversation.chat.assistant-actions',
+                id: 'dsh-session-manager.delete-assistant',
+                order: 30,
               },
-              (props) => h(MessagePickerHost, { translate, ctx }),
+              (props) =>
+                h(MessageDeleteAction, {
+                  sessionId: props.sessionId,
+                  messageId: props.messageId,
+                  role: 'assistant',
+                  translate,
+                  ctx,
+                }),
             ),
+          ),
+        )
+
+        track(() =>
+          ctx.slots.inject('conversation.chat.user-actions', () =>
+            ctx.slots.register(
+              {
+                name: 'conversation.chat.user-actions',
+                id: 'dsh-session-manager.delete-user',
+                order: 30,
+              },
+              (props) =>
+                h(MessageDeleteAction, {
+                  sessionId: props.sessionId,
+                  messageId: props.messageId,
+                  role: 'user',
+                  translate,
+                  ctx,
+                }),
+            ),
+          ),
+        )
+
+        track(() =>
+          ctx.slots.inject('conversation.input.overlay', () => [
             ctx.slots.register(
               {
                 name: 'conversation.input.overlay',
