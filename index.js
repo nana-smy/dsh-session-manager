@@ -53,7 +53,7 @@ const ROUTE_PREFIX = '/__dsh-session-manager'
 const WEB_APP_BUNDLE = '@deepseek-ai/dsh-web-app'
 
 /** Keep in sync with package.json; printed at activation so a log proves mount. */
-const VERSION = '0.1.34'
+const VERSION = '0.1.35'
 
 /** Best-effort DSH version of the host that loaded us (pnpm paths are deep). */
 function dshVersion() {
