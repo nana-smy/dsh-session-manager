@@ -227,6 +227,34 @@ test('0.1.44: undo toasts stay reachable for the whole undo window and never cov
   // The settings drawer undo toast now lives for the whole 5-minute undo window
   // and can be dismissed, matching the inline selection toast.
   assert.match(source, /toastTimer\.current = setTimeout\(\(\) => setToast\(null\), action \? UNDO_WINDOW_MS : 2600\)/)
-  assert.match(source, /'aria-label': '关闭'/)
+  assert.match(source, /'aria-label': translate\('关闭'\)/)
   assert.match(source, /onClose: \(\) => setToast\(null\)/)
+})
+
+test('0.1.45: English copy covers every translated label', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  const table = source.match(/const EN = \{([\s\S]*?)\n    \}/)
+  assert.ok(table, 'EN dictionary is present')
+  const keys = new Set([...table[1].matchAll(/^\s*'((?:[^'\\]|\\.)*)':/gm)].map((match) => match[1]))
+  for (const match of source.matchAll(/translate\('((?:[^'\\]|\\.)*)'/g)) {
+    assert.ok(keys.has(match[1]), `missing English translation for ${match[1]}`)
+  }
+  assert.match(source, /row\.workspaceTitle \|\| translate\('未分组'\)/)
+  assert.match(source, /const ZH = Object\.fromEntries\(Object\.keys\(EN\)\.map\(\(key\) => \[key, key\]\)\)/)
+  assert.match(source, /locale\.register\(NAMESPACE, 'zh', ZH\)/)
+  assert.doesNotMatch(source, /locale\.register\(NAMESPACE, 'zh', \{\}\)/, 'empty zh dict falls through DSH zh->en fallback')
+  assert.match(source, /translate\('\{n\} 轮'\)/)
+  assert.match(source, /translate\('删除后 5 分钟内可撤销'\)/)
+  assert.match(source, /'aria-label': translate\('关闭'\)/)
+  assert.match(source, /translate\('所有对话（\{n\}）'\)/)
+  assert.match(source, /translate\('回收站（\{n\}）'\)/)
+})
+
+test('0.1.45: selected-message Markdown uses the same ordinals as the drawer', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  // Real DSH logs number turns from 1, so `turn.index + 1` labelled turn 5
+  // as turn 6. Count the rows in display order, exactly like TurnCard.
+  assert.doesNotMatch(source, /## 第 \$\{turn\.index \+ 1\} 轮/)
+  assert.match(source, /const buildMarkdown = \(\) => \{\s*const lines = \[`# \$\{detail\.title \|\| detail\.sessionId\}`, ''\]\s*let ordinal = 0\s*for \(const turn of detail\.turns\) \{\s*ordinal \+= 1/)
+  assert.match(source, /## \$\{translate\('第 \{n\} 轮'\)\.replace\('\{n\}', String\(ordinal\)\)\}/)
 })
