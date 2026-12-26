@@ -36,7 +36,9 @@ window.__ModuleLoader__.load({
       '统一管理这台机器上的对话：批量删除、归档、置顶，以及逐条清理对话里的消息。':
         'Manage every conversation on this machine: batch delete, archive, pin, and clean up messages inside a conversation.',
       '所有对话': 'All conversations',
+      '所有对话（{n}）': 'All conversations ({n})',
       '回收站': 'Recycle bin',
+      '回收站（{n}）': 'Recycle bin ({n})',
       '搜索标题、ID 或路径': 'Search title, ID or path',
       '全部': 'All',
       '进行中': 'Live',
@@ -88,6 +90,7 @@ window.__ModuleLoader__.load({
       '返回': 'Back',
       '这个对话还没有消息': 'This conversation has no messages yet',
       '第 {n} 轮': 'Turn {n}',
+      '{n} 轮': '{n} turn(s)',
       '用户': 'User',
       '助手': 'Assistant',
       '工具调用 {n} 次': '{n} tool call(s)',
@@ -99,10 +102,23 @@ window.__ModuleLoader__.load({
       '将删除所选消息所在的 {n} 轮（提问与回复一起删除），会话日志会被重写并保留备份。':
         'The {n} turn(s) holding the selected messages will be removed (question and answer together); the log is rewritten and a backup is kept.',
       '复制': 'Copy',
+      '导出': 'Export',
       '导出 Markdown': 'Export Markdown',
+      '导出完成': 'Export ready',
+      '导出失败：{msg}': 'Export failed: {msg}',
       '删除消息': 'Delete messages',
       '复制到剪贴板成功': 'Copied to the clipboard',
-      '导出完成': 'Export ready',
+      '删除后 5 分钟内可撤销': 'Undo is available for 5 minutes after deleting',
+      '关闭': 'Close',
+      '退出选择': 'Exit selection',
+      '选择这条': 'Select this message',
+      '已删除 {n} 条消息': 'Deleted {n} message(s)',
+      '将删除 {n} 条消息，同一轮的提问与回复可分别保留；会话 ID 和标题保持不变。':
+        '{n} message(s) will be removed; the prompt and reply of the same turn can be kept separately. The session ID and title stay the same.',
+      '将删除 {n} 条消息，同一轮的提问与回复可分别保留；会话日志会被重写并保留备份。':
+        '{n} message(s) will be removed; the prompt and reply of the same turn can be kept separately. The log is rewritten and a backup is kept.',
+      '至少保留一条消息；要清空请直接删除整个会话':
+        'Keep at least one message; delete the whole conversation to clear it',
       '多选消息': 'Select messages',
       '选择消息': 'Select messages',
       '更多': 'More',
@@ -134,6 +150,12 @@ window.__ModuleLoader__.load({
       '打开': 'Open',
       '（这一轮没有可导出的文本）': '(no text to export in this turn)',
     }
+
+    /* DSH's locale fallback chain is zh -> en, so an empty zh dictionary made
+     * every translated label fall through to the English text even when the UI
+     * language was Chinese. Registered zh entries map each key to its Chinese
+     * source text so it stops there. */
+    const ZH = Object.fromEntries(Object.keys(EN).map((key) => [key, key]))
 
     const translateCache = new Map()
 
@@ -321,13 +343,26 @@ window.__ModuleLoader__.load({
         {
           className: undoToastVisible() ? 'smx-toast smx-toast-stacked' : 'smx-toast',
           role: 'status',
-          title: action ? '删除后 5 分钟内可撤销' : undefined,
+          title: action ? translate('删除后 5 分钟内可撤销') : undefined,
         },
         h('span', { className: 'smx-toast-text' }, text),
         action
           ? h(
               'button',
-              { type: 'button', className: 'smx-toast-action', onClick: () => action.run() },
+              {
+                type: 'button',
+                className: 'smx-toast-action',
+                onClick: async (event) => {
+                  const button = event?.currentTarget
+                  if (button?.disabled === true) return
+                  if (button) button.disabled = true
+                  try {
+                    await action.run()
+                  } catch {
+                    if (button) button.disabled = false
+                  }
+                },
+              },
               translate(action.label),
             )
           : null,
@@ -337,7 +372,7 @@ window.__ModuleLoader__.load({
               {
                 type: 'button',
                 className: 'smx-toast-close',
-                'aria-label': '关闭',
+                'aria-label': translate('关闭'),
                 onClick: () => {
                   if (typeof onClose === 'function') onClose()
                 },
@@ -592,7 +627,7 @@ window.__ModuleLoader__.load({
       }))
     }
 
-    function inlineMarkdown(store) {
+    function inlineMarkdown(store, translate = (key) => key) {
       const title = store.detail?.title || store.sessionId || ''
       const lines = [`# ${title}`, '']
       let ordinal = 0
@@ -601,9 +636,9 @@ window.__ModuleLoader__.load({
         const bot = store.selection.has(`${turn.index}:assistant`) ? visibleText(turn.assistant || '') : ''
         if (!user && !bot) continue
         ordinal += 1
-        lines.push(`## 第 ${ordinal} 轮`, '')
-        if (user) lines.push('**用户**', '', user, '')
-        if (bot) lines.push('**助手**', '', bot, '')
+        lines.push(`## ${translate('第 {n} 轮').replace('{n}', String(ordinal))}`, '')
+        if (user) lines.push(`**${translate('用户')}**`, '', user, '')
+        if (bot) lines.push(`**${translate('助手')}**`, '', bot, '')
       }
       return lines.join('\n')
     }
@@ -835,7 +870,7 @@ window.__ModuleLoader__.load({
             disabled: count === 0,
             onClick: async () => {
               try {
-                await copyText(inlineMarkdown(store))
+                await copyText(inlineMarkdown(store, translate))
                 say(translate('已复制 {n} 条消息').replace('{n}', String(count)))
               } catch (exception) {
                 say(String(exception.message || exception))
@@ -852,7 +887,7 @@ window.__ModuleLoader__.load({
             disabled: count === 0,
             onClick: () => {
               const stem = (store.detail?.title || store.sessionId || 'session').replace(/[\\/:*?"<>|]+/g, '-').slice(0, 40)
-              downloadText(`${stem}.md`, inlineMarkdown(store))
+              downloadText(`${stem}.md`, inlineMarkdown(store, translate))
               say(translate('导出完成'))
             },
           },
@@ -1117,12 +1152,14 @@ window.__ModuleLoader__.load({
 
       const buildMarkdown = () => {
         const lines = [`# ${detail.title || detail.sessionId}`, '']
+        let ordinal = 0
         for (const turn of detail.turns) {
+          ordinal += 1
           const picked = []
-          if (turn.user && selection.has(`${turn.index}:user`)) picked.push(['用户', turn.user])
-          if (turn.assistant && selection.has(`${turn.index}:assistant`)) picked.push(['助手', turn.assistant])
+          if (turn.user && selection.has(`${turn.index}:user`)) picked.push([translate('用户'), turn.user])
+          if (turn.assistant && selection.has(`${turn.index}:assistant`)) picked.push([translate('助手'), turn.assistant])
           if (picked.length === 0) continue
-          lines.push(`## 第 ${turn.index + 1} 轮`, '')
+          lines.push(`## ${translate('第 {n} 轮').replace('{n}', String(ordinal))}`, '')
           for (const [role, text] of picked) lines.push(`**${role}**`, '', text, '')
         }
         return lines.join('\n')
@@ -1222,7 +1259,7 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { className: 'smx-drawer-sub' },
-                `${detail.turns.length} 轮 · ${translate('共 {n} 个事件').replace('{n}', String(detail.totalEvents ?? 0))}`,
+                `${translate('{n} 轮').replace('{n}', String(detail.turns.length))} · ${translate('共 {n} 个事件').replace('{n}', String(detail.totalEvents ?? 0))}`,
               ),
             ),
             h('button', { type: 'button', className: 'smx-btn smx-btn-ghost', onClick: onClose }, translate('返回')),
@@ -1591,7 +1628,7 @@ window.__ModuleLoader__.load({
               className: tab === 'sessions' ? 'smx-tab smx-tab-on' : 'smx-tab',
               onClick: () => setTab('sessions'),
             },
-            `${translate('所有对话')}（${rows.length}）`,
+            `${translate('所有对话（{n}）').replace('{n}', String(rows.length))}`,
           ),
           h(
             'button',
@@ -1602,7 +1639,7 @@ window.__ModuleLoader__.load({
               className: tab === 'trash' ? 'smx-tab smx-tab-on' : 'smx-tab',
               onClick: () => setTab('trash'),
             },
-            `${translate('回收站')}（${trash.length}）`,
+            `${translate('回收站（{n}）').replace('{n}', String(trash.length))}`,
           ),
         ),
 
@@ -1706,7 +1743,7 @@ window.__ModuleLoader__.load({
                             h(
                               'div',
                               { className: 'smx-row-meta' },
-                              h('span', null, row.workspaceTitle || '未分组'),
+                              h('span', null, row.workspaceTitle || translate('未分组')),
                               h('span', { className: 'smx-dot' }, '·'),
                               h('span', null, formatTime(row.updatedAt)),
                               h('span', { className: 'smx-dot' }, '·'),
@@ -2158,7 +2195,7 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
         let locale = optionalService('locale')
         if (locale && typeof locale.register === 'function') {
           track(() => locale.register(NAMESPACE, 'en', EN))
-          track(() => locale.register(NAMESPACE, 'zh', {}))
+          track(() => locale.register(NAMESPACE, 'zh', ZH))
         }
         let bound
         if (locale && typeof locale.bind === 'function') {
