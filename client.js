@@ -314,17 +314,35 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function Toast({ text, action, translate }) {
+    function Toast({ text, action, translate, onClose }) {
       if (!text) return null
       return h(
         'div',
-        { className: 'smx-toast', role: 'status' },
+        {
+          className: undoToastVisible() ? 'smx-toast smx-toast-stacked' : 'smx-toast',
+          role: 'status',
+          title: action ? '删除后 5 分钟内可撤销' : undefined,
+        },
         h('span', { className: 'smx-toast-text' }, text),
         action
           ? h(
               'button',
               { type: 'button', className: 'smx-toast-action', onClick: () => action.run() },
               translate(action.label),
+            )
+          : null,
+        action
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'smx-toast-close',
+                'aria-label': '关闭',
+                onClick: () => {
+                  if (typeof onClose === 'function') onClose()
+                },
+              },
+              '×',
             )
           : null,
       )
@@ -594,6 +612,11 @@ window.__ModuleLoader__.load({
     const UNDO_STORAGE_KEY = 'dsh-session-manager:undo'
     let inlineUndoNode = null
 
+    /** True while the 5-minute undo toast is on screen (it owns the bottom slot). */
+    function undoToastVisible() {
+      return inlineUndoNode !== null && inlineUndoNode.isConnected !== false
+    }
+
     function clearPersistedUndo() {
       try { localStorage.removeItem(UNDO_STORAGE_KEY) } catch {}
     }
@@ -651,7 +674,9 @@ window.__ModuleLoader__.load({
       if (typeof document === 'undefined') return
       if (plainToastNode !== null) plainToastNode.remove()
       const node = document.createElement('div')
-      node.className = 'smx-toast smx-inline-toast'
+      // Never sit on top of the undo toast: a guard/error message arriving in
+      // the 5-minute undo window used to cover it completely.
+      node.className = undoToastVisible() ? 'smx-toast smx-inline-toast smx-toast-stacked' : 'smx-toast smx-inline-toast'
       node.setAttribute('role', 'status')
       node.textContent = text
       document.body.appendChild(node)
@@ -769,7 +794,12 @@ window.__ModuleLoader__.load({
       const toastNode = toast
         ? h(
             'div',
-            { className: 'smx-toast smx-inline-toast', role: 'status' },
+            {
+              className: undoToastVisible()
+                ? 'smx-toast smx-inline-toast smx-toast-stacked'
+                : 'smx-toast smx-inline-toast',
+              role: 'status',
+            },
             h('span', { className: 'smx-toast-text' }, toast.text),
             toast.action
               ? h(
@@ -1302,7 +1332,9 @@ window.__ModuleLoader__.load({
       const say = useCallback((text, action) => {
         setToast({ text, action: action || null })
         if (toastTimer.current !== null) clearTimeout(toastTimer.current)
-        toastTimer.current = setTimeout(() => setToast(null), action ? 8000 : 2600)
+        // An undo toast lives for the whole undo window, same as the inline
+        // selection toast; plain confirmations disappear quickly.
+        toastTimer.current = setTimeout(() => setToast(null), action ? UNDO_WINDOW_MS : 2600)
       }, [])
 
       const load = useCallback(async () => {
@@ -1791,7 +1823,12 @@ window.__ModuleLoader__.load({
           : null,
 
         h(ConfirmDialog, { request: confirm, translate, onClose: () => setConfirm(null) }),
-        h(Toast, { text: toast ? toast.text : '', action: toast ? toast.action : null, translate }),
+        h(Toast, {
+          text: toast ? toast.text : '',
+          action: toast ? toast.action : null,
+          translate,
+          onClose: () => setToast(null),
+        }),
       )
     }
 
@@ -2053,6 +2090,7 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
 .smx-inline-count { font-size: 12px; color: var(--smx-fg2, #646a73); white-space: nowrap; }
 .smx-inline-mark input { margin: 0; }
 .smx-inline-toast { position: fixed; left: 50%; bottom: 46px; transform: translateX(-50%); }
+.smx-toast.smx-toast-stacked { bottom: 96px; }
 
 `
 
