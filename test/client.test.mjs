@@ -217,3 +217,16 @@ test('0.1.43: "takes the reply along" copy only appears when the turn actually h
   const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
   assert.match(source, /if \(turn\.assistant\) \{\s*effective\.add\(`\$\{turn\.index\}:assistant`\)\s*wholeTurn = true\s*\}/)
 })
+
+test('0.1.44: undo toasts stay reachable for the whole undo window and never cover each other', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  // Guard / error toasts must not sit exactly on top of the 5-minute undo toast.
+  assert.match(source, /function undoToastVisible\(\)/)
+  assert.equal((source.match(/smx-toast-stacked/g) || []).length, 4, 'three toast renderers + the CSS rule')
+  assert.match(source, /\.smx-toast\.smx-toast-stacked \{ bottom: 96px; \}/)
+  // The settings drawer undo toast now lives for the whole 5-minute undo window
+  // and can be dismissed, matching the inline selection toast.
+  assert.match(source, /toastTimer\.current = setTimeout\(\(\) => setToast\(null\), action \? UNDO_WINDOW_MS : 2600\)/)
+  assert.match(source, /'aria-label': '关闭'/)
+  assert.match(source, /onClose: \(\) => setToast\(null\)/)
+})
