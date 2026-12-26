@@ -226,6 +226,9 @@ test('opens the turn drawer for one conversation', async () => {
     removeMessages.click()
   })
   assert.match(container.textContent, /删除选中的消息？/)
+  // Deleting a user message takes its assistant reply with it, so the dialog
+  // must spell that out and count the whole turn (2 messages), not 1.
+  assert.match(container.textContent, /将删除 2 条消息（删除提问会连同该轮回复一起删除）/)
 
   const confirm = [...container.querySelectorAll('button')].filter((button) => button.textContent === '删除').pop()
   await act(async () => {
@@ -235,7 +238,7 @@ test('opens the turn drawer for one conversation', async () => {
 
   const deletion = writes.find((write) => write.url.includes('messages/delete'))
   assert.deepEqual(deletion.body, { sessionId: 'session-aaa', messages: [{ turn: 0, role: 'user' }] })
-  assert.match(container.textContent, /已删除 1 条消息/)
+  assert.match(container.textContent, /已删除 2 条消息/)
 
   const undo = [...container.querySelectorAll('button')].find((button) => button.textContent === '撤销')
   assert.ok(undo, 'undo button rides the toast')
