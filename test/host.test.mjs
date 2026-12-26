@@ -679,3 +679,77 @@ test('a delete that fails partway rolls every moved payload back', async () => {
   const trash = await manager.__test__.listTrash()
   assert.equal(trash.some((item) => item.id === id), false, 'no half-written trash entry')
 })
+
+test('editing a non-live session never claims persistence write ownership', async () => {
+  const id = 'session-idle-0001'
+  await writeSession({ id })
+  const opens = []
+  const handle = { close: async () => {}, flush: async () => {}, append: async () => {} }
+  const ctx = {
+    get: (key) => {
+      if (key === 'sessions') return { get: () => undefined, flush: async () => {} }
+      if (key === 'agents') return { get: () => undefined }
+      if (key === 'sessionPersistence') {
+        return {
+          tracker: { writers: new Map() },
+          open: async (sessionId, mode) => {
+            opens.push({ sessionId, mode })
+            return handle
+          },
+        }
+      }
+      return undefined
+    },
+    emit() {},
+  }
+  const deleted = await manager.__test__.deleteMessages(ctx, id, [], [{ turn: 1, role: 'assistant' }])
+  assert.ok(deleted.backup, 'delete keeps a backup')
+  assert.equal(opens.length, 0, 'deleting a session that is not live must not open a write handle')
+  const restored = await manager.__test__.restoreMessages(ctx, id, deleted.backup)
+  assert.equal(restored.restoredFrom, path.basename(deleted.backup))
+  assert.equal(opens.length, 0, 'undoing in a session that is not live must not open a write handle either')
+})
+
+test('stale message ids are rejected instead of deleting a shifted turn', async () => {
+  const id = 'session-stale-0001'
+  const list = [
+    { seq: 0, time: 1765000101000, type: 'turn/start', data: { turn: 0 } },
+    { seq: 1, time: 1765000102000, type: 'user/message', data: { turn: 0, id: 'u-turn-0', content: [{ type: 'text', text: '第一轮的问题' }] } },
+    { seq: 2, time: 1765000103000, type: 'assistant/message', data: { turn: 0, message: { id: 'a-turn-0', content: [{ type: 'text', text: '第一轮的回答' }] } } },
+    { seq: 3, time: 1765000104000, type: 'turn/end', data: { turn: 0 } },
+    { seq: 4, time: 1765000105000, type: 'turn/start', data: { turn: 1 } },
+    { seq: 5, time: 1765000106000, type: 'user/message', data: { turn: 1, id: 'u-turn-1', content: [{ type: 'text', text: '第二轮的问题' }] } },
+    { seq: 6, time: 1765000107000, type: 'assistant/message', data: { turn: 1, message: { id: 'a-turn-1', content: [{ type: 'text', text: '第二轮的回答' }] } } },
+    { seq: 7, time: 1765000108000, type: 'turn/end', data: { turn: 1 } },
+  ]
+  await writeSession({ id, eventList: list })
+  const ctx = { get: () => undefined, emit() {} }
+  await assert.rejects(
+    () => manager.__test__.deleteMessages(ctx, id, [], [{ turn: 0, role: 'user', messageId: 'u-turn-1' }]),
+    /会话内容已在别处发生变化/,
+  )
+  await assert.rejects(
+    () => manager.__test__.deleteMessages(ctx, id, [], [{ turn: 1, role: 'assistant', messageId: 'a-turn-0' }]),
+    /会话内容已在别处发生变化/,
+  )
+  // A fresh selection still deletes the intended message.
+  const result = await manager.__test__.deleteMessages(ctx, id, [], [{ turn: 1, role: 'assistant', messageId: 'a-turn-1' }])
+  assert.equal(result.removedMessages, 1)
+  const after = manager.__test__.foldTurns((await manager.__test__.readSessionLog(id)).events)
+  assert.equal(after.get(0).assistant.join(''), '第一轮的回答')
+  assert.equal(after.get(1).assistant.join(''), '')
+})
+
+test('HTTP payload keeps the per-message id so stale selections can be detected', () => {
+  const rows = manager.__test__.messagesOf({
+    messages: [
+      { turn: 2, role: 'user', messageId: 'u-2' },
+      { turn: 2, role: 'user', messageId: 'u-2-dup' },
+      { turn: 3, role: 'assistant' },
+    ],
+  })
+  assert.deepEqual(rows, [
+    { turn: 2, role: 'user', messageId: 'u-2' },
+    { turn: 3, role: 'assistant' },
+  ])
+})
