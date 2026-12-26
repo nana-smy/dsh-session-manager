@@ -195,3 +195,25 @@ test('0.1.42: turn-aware delete counts, session switch exits selection, panel re
   assert.match(source, /tab === 'trash'\s*\?\s*translate\('回收站共 \{n\} 项'\)/)
   assert.match(source, /translate\('运行中'\)/)
 })
+
+test('0.1.43: editing another session from the panel keeps the open conversation on screen', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  // reloadSessionInPlace only re-opens the conversation that is actually on
+  // screen; editing a non-open session from the settings drawer must not switch
+  // the user away from the conversation they were reading.
+  assert.match(source, /let activeSessionId/)
+  assert.match(source, /activeSessionId === undefined \|\| activeSessionId === sessionId/)
+  // Message components of the open conversation record which session is shown.
+  assert.equal((source.match(/activeSessionId = sessionId/g) || []).length, 3)
+})
+
+test('0.1.43: delete requests carry the message ids the selection was built from', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  assert.equal((source.match(/const messageId = role === 'user' \? row\?\.userMessageId : row\?\.assistantMessageId/g) || []).length, 2)
+  assert.match(source, /typeof messageId === 'string' && messageId\.length > 0 \? \{ messageId \} : \{\}/)
+})
+
+test('0.1.43: "takes the reply along" copy only appears when the turn actually has a reply', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  assert.match(source, /if \(turn\.assistant\) \{\s*effective\.add\(`\$\{turn\.index\}:assistant`\)\s*wholeTurn = true\s*\}/)
+})
