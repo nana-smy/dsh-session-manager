@@ -182,6 +182,11 @@ window.__ModuleLoader__.load({
       return data
     }
 
+    // Session currently on screen; the message components of the open
+    // conversation record it on render. The settings panel must not yank the
+    // user to another conversation when it edits a session that is not open.
+    let activeSessionId
+
     /**
      * Reload one session after the Host rewrote its log in place. The content
      * stream is rebuilt from disk and projections (title, stats, outline) are
@@ -220,8 +225,15 @@ window.__ModuleLoader__.load({
         void sessions.refreshProjections(sessionId).catch(() => {})
       }
       if (typeof sessions.refresh === 'function') void sessions.refresh().catch(() => {})
+      // Only the conversation on screen is re-opened (that is what repaints it).
+      // Switching to a session edited from the settings panel would move the user
+      // out of the conversation they were reading.
       const workspace = ctx.get('uiWorkspace')
-      if (workspace !== undefined && typeof workspace.openSession === 'function') {
+      if (
+        workspace !== undefined
+        && typeof workspace.openSession === 'function'
+        && (activeSessionId === undefined || activeSessionId === sessionId)
+      ) {
         workspace.openSession(sessionId)
       }
     }
@@ -688,9 +700,13 @@ window.__ModuleLoader__.load({
         const turn = byIndex.get(Number(rawIndex))
         if (turn === undefined) continue
         if (role === 'user') {
-          wholeTurn = true
           if (turn.user) effective.add(`${turn.index}:user`)
-          if (turn.assistant) effective.add(`${turn.index}:assistant`)
+          // Only warn about taking the reply along when this turn actually has
+          // one; a prompt whose reply is already gone is a plain 1-message delete.
+          if (turn.assistant) {
+            effective.add(`${turn.index}:assistant`)
+            wholeTurn = true
+          }
         } else if (role === 'assistant' && turn.assistant) {
           effective.add(`${turn.index}:assistant`)
         }
@@ -700,6 +716,7 @@ window.__ModuleLoader__.load({
 
     function InlineBar({ translate, sessionId, deleteMessages, restoreMessages }) {
       const store = useInline()
+      if (typeof sessionId === 'string' && sessionId.length > 0) activeSessionId = sessionId
       const [toast, setToast] = useState(null)
       const timer = useRef(null)
       const [busy, setBusy] = useState(false)
@@ -730,10 +747,17 @@ window.__ModuleLoader__.load({
       }, [store.active])
       if (!store.active) return null
       const count = store.selection.size
-      const parts = [...store.selection].map((key) => ({
-        turn: Number(String(key).split(':')[0]),
-        role: String(key).split(':')[1],
-      })).filter((part) => Number.isFinite(part.turn) && (part.role === 'user' || part.role === 'assistant'))
+      const parts = [...store.selection].map((key) => {
+        const turn = Number(String(key).split(':')[0])
+        const role = String(key).split(':')[1]
+        const row = (store.detail?.turns || []).find((item) => item && item.index === turn)
+        const messageId = role === 'user' ? row?.userMessageId : row?.assistantMessageId
+        return {
+          turn,
+          role,
+          ...(typeof messageId === 'string' && messageId.length > 0 ? { messageId } : {}),
+        }
+      }).filter((part) => Number.isFinite(part.turn) && (part.role === 'user' || part.role === 'assistant'))
       const summary = deletionSummary(store.detail?.turns, store.selection)
       const deletedCount = summary.effectiveCount
       const say = (text, action) => {
@@ -869,6 +893,7 @@ window.__ModuleLoader__.load({
 
     function HeaderSelectButton({ sessionId, translate }) {
       if (typeof sessionId !== 'string' || sessionId.length === 0) return null
+      activeSessionId = sessionId
       return h(
         'button',
         {
@@ -893,6 +918,7 @@ window.__ModuleLoader__.load({
     function MessageDeleteAction({ sessionId, messageId, role, translate }) {
       if (typeof sessionId !== 'string' || sessionId.length === 0) return null
       if (typeof messageId !== 'string' || messageId.length === 0) return null
+      activeSessionId = sessionId
       const label = translate('删除这条消息')
       return h(
         'button',
@@ -1011,10 +1037,17 @@ window.__ModuleLoader__.load({
       const selection = detail.selection || new Set()
       const turnOf = (key) => Number(String(key).split(':')[0])
       const selectedTurns = [...new Set([...selection].map(turnOf).filter(Number.isFinite))]
-      const selectedParts = [...selection].map((key) => ({
-        turn: turnOf(key),
-        role: String(key).split(':')[1],
-      })).filter((part) => Number.isFinite(part.turn) && (part.role === 'user' || part.role === 'assistant'))
+      const selectedParts = [...selection].map((key) => {
+        const turn = turnOf(key)
+        const role = String(key).split(':')[1]
+        const row = (detail.turns || []).find((item) => item && item.index === turn)
+        const messageId = role === 'user' ? row?.userMessageId : row?.assistantMessageId
+        return {
+          turn,
+          role,
+          ...(typeof messageId === 'string' && messageId.length > 0 ? { messageId } : {}),
+        }
+      }).filter((part) => Number.isFinite(part.turn) && (part.role === 'user' || part.role === 'assistant'))
       const summary = deletionSummary(detail.turns, selection)
 
       const toggleMessage = (key) => {
