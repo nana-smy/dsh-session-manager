@@ -53,7 +53,7 @@ const ROUTE_PREFIX = '/__dsh-session-manager'
 const WEB_APP_BUNDLE = '@deepseek-ai/dsh-web-app'
 
 /** Keep in sync with package.json; printed at activation so a log proves mount. */
-const VERSION = '0.1.42'
+const VERSION = '0.1.43'
 
 /** Best-effort DSH version of the host that loaded us (pnpm paths are deep). */
 function dshVersion() {
@@ -1381,6 +1381,18 @@ async function deleteMessagesLocked(ctx, sessionId, selected, selectedParts) {
   const rolesByTurn = new Map()
   for (const part of parts) {
     if (part.role !== 'user' && part.role !== 'assistant') throw new Error('无效的消息角色')
+    // The client sends the message id it saw when the selection was built.
+    // Another tab / device may have deleted a turn in between, which shifts
+    // every later turn index; without this check the same {turn, role} would
+    // silently delete a different message. A missing id (older client or API
+    // caller) keeps working on turn numbers alone.
+    if (typeof part.messageId === 'string' && part.messageId.length > 0) {
+      const turn = liveTurns.get(part.turn)
+      const ids = part.role === 'user' ? turn?.userMessageIds : turn?.assistantMessageIds
+      if (!Array.isArray(ids) || !ids.includes(part.messageId)) {
+        throw new Error('会话内容已在别处发生变化，请重新选择要删除的消息')
+      }
+    }
     const set = rolesByTurn.get(part.turn) ?? new Set()
     set.add(part.role)
     rolesByTurn.set(part.turn, set)
@@ -1705,7 +1717,12 @@ async function deleteMessagesLocked(ctx, sessionId, selected, selectedParts) {
       rebuildAgentContextViews(liveAgent, liveSession)
     }
   }
-  if (rebound03 === null && typeof persistence?.open === 'function') {
+  // Only a live session needs its writer taken over. Opening a write handle for
+  // a session that is not loaded would claim single-writer ownership with no
+  // owner to release it, and the next prompt in that session would fail with
+  // "session already in use" (SessionAlreadyOwnedError) until the process
+  // restarts — the file rewrite itself needs no handle.
+  if (rebound03 === null && liveSession !== undefined && typeof persistence?.open === 'function') {
     await persistence.open(sessionId, 'write').catch((error) => warn('persistence reopen failed', sessionId, textOf(error)))
   }
   return {
@@ -1866,7 +1883,9 @@ async function restoreMessagesLocked(ctx, sessionId, backup) {
       rebuildAgentContextViews(liveAgent, liveSession)
     }
   }
-  if (rebound03 === null && typeof persistence?.open === 'function') {
+  // Same ownership rule as deleteMessagesLocked: never take a write handle for
+  // a session that is not live, or its next prompt fails as "already in use".
+  if (rebound03 === null && liveSession !== undefined && typeof persistence?.open === 'function') {
     await persistence.open(sessionId, 'write').catch((error) => warn('undo persistence reopen failed', sessionId, textOf(error)))
   }
   await fsp.unlink(file).catch(() => undefined)
@@ -1935,7 +1954,11 @@ const messagesOf = (payload) => {
     const key = `${item.turn}:${item.role}`
     if (seen.has(key)) continue
     seen.add(key)
-    rows.push({ turn: item.turn, role: item.role })
+    rows.push({
+      turn: item.turn,
+      role: item.role,
+      ...(typeof item.messageId === 'string' && item.messageId.length > 0 ? { messageId: item.messageId } : {}),
+    })
   }
   return rows
 }
@@ -2281,6 +2304,7 @@ export const __test__ = {
   splitZstdFrames,
   decodeLogBuffer,
   foldTurns,
+  messagesOf,
   deleteMessages,
   restoreMessages,
   deleteSession,
