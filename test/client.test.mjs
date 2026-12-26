@@ -176,3 +176,22 @@ test('DSH 0.3 cordis: optional services are read via ctx.get and late contextMen
   assert.equal(menus[0].target, 'session')
   assert.equal(menus[1].target, 'sessionHeader')
 })
+
+test('0.1.42: turn-aware delete counts, session switch exits selection, panel refreshes the open chat', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  // Counts and the "keep at least one message" guard follow turns: a selected
+  // user prompt also takes its assistant reply with it.
+  assert.match(source, /function deletionSummary\(turns, selection\)/)
+  assert.match(source, /summary\.remaining <= 0/)
+  assert.match(source, /删除提问会连同该轮回复一起删除/)
+  // Opening another conversation ends the inline selection instead of leaving
+  // a stale bar that still acts on the previous conversation.
+  assert.match(source, /sessionId: props\.sessionId/)
+  assert.match(source, /if \(store\.sessionId !== sessionId\) store\.exit\(\)/)
+  // Deleting from the Settings drawer refreshes the conversation that stays
+  // open behind the dialog, and the panel copy matches what the chips mean.
+  assert.equal((source.match(/onSessionChanged\(detail\.sessionId\)/g) || []).length, 2)
+  assert.match(source, /onSessionChanged: \(sessionId\) =>/)
+  assert.match(source, /tab === 'trash'\s*\?\s*translate\('回收站共 \{n\} 项'\)/)
+  assert.match(source, /translate\('运行中'\)/)
+})
