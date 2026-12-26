@@ -43,6 +43,7 @@ window.__ModuleLoader__.load({
       '已归档': 'Archived',
       '已置顶': 'Pinned',
       '当前会话': 'Current',
+      '运行中': 'Live',
       '刷新': 'Refresh',
       '全选': 'Select all',
       '反选': 'Invert',
@@ -60,6 +61,7 @@ window.__ModuleLoader__.load({
       '没有匹配的对话': 'No conversation matches',
       '还没有对话': 'No conversations yet',
       '共 {n} 个对话': '{n} conversations',
+      '回收站共 {n} 项': '{n} items in the recycle bin',
       '共 {n} 个事件': '{n} events',
       '未分组': 'Ungrouped',
       '操作失败：{msg}': 'Action failed: {msg}',
@@ -123,6 +125,10 @@ window.__ModuleLoader__.load({
         'This message is not in the current session digest. Refresh the page and try again.',
       '将删除 {n} 轮消息（提问与回复一起），会话日志会被重写并保留备份。':
         '{n} turn(s) will be removed (question and answer together); the log is rewritten and a backup is kept.',
+      '将删除 {n} 条消息（删除提问会连同该轮回复一起删除）；会话 ID 和标题保持不变。':
+        '{n} message(s) will be removed (deleting a prompt also removes its reply). The session ID and title stay the same.',
+      '将删除 {n} 条消息（删除提问会连同该轮回复一起删除）；会话日志会被重写并保留备份。':
+        '{n} message(s) will be removed (deleting a prompt also removes its reply). The log is rewritten and a backup is kept.',
       '会话数据仍被占用，请先切到别的对话再试。': 'The session is still in use. Switch to another conversation and try again.',
       '删除失败：{msg}': 'Delete failed: {msg}',
       '打开': 'Open',
@@ -329,6 +335,7 @@ window.__ModuleLoader__.load({
       selection: new Set(),
       byUserRpc: new Map(),
       byAssistant: new Map(),
+      pendingPreselects: [],
       listeners: new Set(),
       subscribe(listener) {
         this.listeners.add(listener)
@@ -351,6 +358,13 @@ window.__ModuleLoader__.load({
         this.patch({ byUserRpc, byAssistant })
       },
       async enter(sessionId, preselect) {
+        // Already loading this conversation: queue the extra message instead of
+        // starting a second fetch whose completion would wipe the first pick.
+        if (this.active && this.sessionId === sessionId && this.loading) {
+          if (preselect !== undefined) this.pendingPreselects.push(preselect)
+          return
+        }
+        const pending = preselect !== undefined ? [preselect] : []
         this.patch({
           active: true,
           sessionId,
@@ -360,12 +374,16 @@ window.__ModuleLoader__.load({
           selection: new Set(),
           byUserRpc: new Map(),
           byAssistant: new Map(),
+          pendingPreselects: pending,
         })
         await this.reload()
         // Clicking the trash button under one message opens multi-select with
         // that message already ticked (Doubao web behaviour), instead of
-        // deleting straight away.
-        if (preselect !== undefined) this.selectFor(preselect.messageId, preselect.role)
+        // deleting straight away. Every pick queued while the digest loaded
+        // is applied once it arrives.
+        const queued = this.pendingPreselects
+        this.pendingPreselects = []
+        for (const pick of queued) this.selectFor(pick.messageId, pick.role)
       },
       /** Tick the checkbox that belongs to one concrete message id. */
       selectFor(messageId, role) {
@@ -382,7 +400,7 @@ window.__ModuleLoader__.load({
         return true
       },
       exit() {
-        this.patch({ active: false, sessionId: null, detail: null, selection: new Set(), error: '' })
+        this.patch({ active: false, sessionId: null, detail: null, selection: new Set(), pendingPreselects: [], error: '' })
       },
       async reload() {
         if (!this.sessionId) return
@@ -653,7 +671,34 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function InlineBar({ translate, deleteMessages, restoreMessages }) {
+    /**
+     * What a selection actually deletes. Deleting the user side of a turn takes
+     * the whole turn with it (DSH cannot keep an assistant reply without its
+     * prompt), so counts, the confirmation copy and the "keep at least one
+     * message" guard must account for the reply that disappears too.
+     */
+    function deletionSummary(turns, selection) {
+      const list = Array.isArray(turns) ? turns : []
+      const totalMessages = list.reduce((sum, turn) => sum + (turn.user ? 1 : 0) + (turn.assistant ? 1 : 0), 0)
+      const byIndex = new Map(list.map((turn) => [turn.index, turn]))
+      const effective = new Set()
+      let wholeTurn = false
+      for (const key of selection || []) {
+        const [rawIndex, role] = String(key).split(':')
+        const turn = byIndex.get(Number(rawIndex))
+        if (turn === undefined) continue
+        if (role === 'user') {
+          wholeTurn = true
+          if (turn.user) effective.add(`${turn.index}:user`)
+          if (turn.assistant) effective.add(`${turn.index}:assistant`)
+        } else if (role === 'assistant' && turn.assistant) {
+          effective.add(`${turn.index}:assistant`)
+        }
+      }
+      return { totalMessages, effectiveCount: effective.size, wholeTurn, remaining: totalMessages - effective.size }
+    }
+
+    function InlineBar({ translate, sessionId, deleteMessages, restoreMessages }) {
       const store = useInline()
       const [toast, setToast] = useState(null)
       const timer = useRef(null)
@@ -662,6 +707,15 @@ window.__ModuleLoader__.load({
       useEffect(() => () => {
         if (timer.current !== null) clearTimeout(timer.current)
       }, [])
+      // Opening another conversation ends the inline selection: the bar is
+      // mounted by the composer of the conversation on screen, and a leftover
+      // selection from the previous conversation would otherwise stay active
+      // with its 删除 button acting on messages no longer visible.
+      useEffect(() => {
+        if (!store.active) return
+        if (typeof sessionId !== 'string' || sessionId.length === 0) return
+        if (store.sessionId !== sessionId) store.exit()
+      }, [sessionId, store.active, store.sessionId])
       // A body-level flag reserves a left gutter while selection mode is open,
       // so the rail never overlaps assistant prose (Doubao's layout).
       useEffect(() => {
@@ -680,10 +734,8 @@ window.__ModuleLoader__.load({
         turn: Number(String(key).split(':')[0]),
         role: String(key).split(':')[1],
       })).filter((part) => Number.isFinite(part.turn) && (part.role === 'user' || part.role === 'assistant'))
-      const messageCount = (store.detail?.turns || []).reduce(
-        (sum, turn) => sum + (turn.user ? 1 : 0) + (turn.assistant ? 1 : 0),
-        0,
-      )
+      const summary = deletionSummary(store.detail?.turns, store.selection)
+      const deletedCount = summary.effectiveCount
       const say = (text, action) => {
         setToast({ text, action: action || null })
         if (timer.current !== null) clearTimeout(timer.current)
@@ -760,15 +812,17 @@ window.__ModuleLoader__.load({
             disabled: count === 0 || busy,
             onClick: () => {
               if (parts.length === 0) return
-              if (parts.length >= messageCount) {
+              if (summary.remaining <= 0) {
                 say(translate('至少保留一条消息；要清空请直接删除整个会话'))
                 return
               }
               setConfirm({
                 title: '删除选中的消息？',
-                body: translate('将删除 {n} 条消息，同一轮的提问与回复可分别保留；会话 ID 和标题保持不变。').replace(
+                body: (summary.wholeTurn
+                  ? translate('将删除 {n} 条消息（删除提问会连同该轮回复一起删除）；会话 ID 和标题保持不变。')
+                  : translate('将删除 {n} 条消息，同一轮的提问与回复可分别保留；会话 ID 和标题保持不变。')).replace(
                   '{n}',
-                  String(parts.length),
+                  String(deletedCount),
                 ),
                 danger: true,
                 confirm: '删除',
@@ -777,7 +831,7 @@ window.__ModuleLoader__.load({
                   const sessionId = store.sessionId
                   try {
                     const data = await deleteMessages(sessionId, parts)
-                    const message = translate('已删除 {n} 条消息').replace('{n}', String(parts.length))
+                    const message = translate('已删除 {n} 条消息').replace('{n}', String(deletedCount))
                     if (data && data.backup) {
                       // Refresh happens in place (reloadSessionInPlace): the
                       // host rebinds the live Session to the rewritten log and
@@ -961,10 +1015,7 @@ window.__ModuleLoader__.load({
         turn: turnOf(key),
         role: String(key).split(':')[1],
       })).filter((part) => Number.isFinite(part.turn) && (part.role === 'user' || part.role === 'assistant'))
-      const totalMessages = detail.turns.reduce(
-        (sum, turn) => sum + (turn.user ? 1 : 0) + (turn.assistant ? 1 : 0),
-        0,
-      )
+      const summary = deletionSummary(detail.turns, selection)
 
       const toggleMessage = (key) => {
         const next = new Set(selection)
@@ -1047,15 +1098,17 @@ window.__ModuleLoader__.load({
 
       const removeTurns = () => {
         if (selectedParts.length === 0) return
-        if (selectedParts.length >= totalMessages) {
+        if (summary.remaining <= 0) {
           setError(translate('至少保留一条消息；要清空请直接删除整个会话'))
           return
         }
         setConfirm({
           title: '删除选中的消息？',
-          body: translate('将删除 {n} 条消息，同一轮的提问与回复可分别保留；会话日志会被重写并保留备份。').replace(
+          body: (summary.wholeTurn
+            ? translate('将删除 {n} 条消息（删除提问会连同该轮回复一起删除）；会话日志会被重写并保留备份。')
+            : translate('将删除 {n} 条消息，同一轮的提问与回复可分别保留；会话日志会被重写并保留备份。')).replace(
             '{n}',
-            String(selectedParts.length),
+            String(summary.effectiveCount),
           ),
           danger: true,
           confirm: '删除',
@@ -1063,7 +1116,7 @@ window.__ModuleLoader__.load({
             try {
               const data = await requirement('messages/delete', { sessionId: detail.sessionId, messages: selectedParts })
               onToast(
-                translate('已删除 {n} 条消息').replace('{n}', String(selectedParts.length)),
+                translate('已删除 {n} 条消息').replace('{n}', String(summary.effectiveCount)),
                 data && data.backup
                   ? {
                       label: translate('撤销'),
@@ -1071,13 +1124,13 @@ window.__ModuleLoader__.load({
                         await requirement('messages/restore', { sessionId: detail.sessionId, backup: data.backup })
                         onToast(translate('已撤销删除'))
                         onRefresh()
-                        if (typeof onSessionChanged === 'function') onSessionChanged()
+                        if (typeof onSessionChanged === 'function') onSessionChanged(detail.sessionId)
                       },
                     }
                   : null,
               )
               onRefresh()
-              if (typeof onSessionChanged === 'function') onSessionChanged()
+              if (typeof onSessionChanged === 'function') onSessionChanged(detail.sessionId)
             } catch {
               /* shown below */
             }
@@ -1193,7 +1246,7 @@ window.__ModuleLoader__.load({
      * The Settings section.
      * ------------------------------------------------------------------ */
 
-    function Section({ translate }) {
+    function Section({ translate, onSessionChanged }) {
       const [rows, setRows] = useState([])
       const [loading, setLoading] = useState(true)
       const [error, setError] = useState('')
@@ -1581,7 +1634,7 @@ window.__ModuleLoader__.load({
                               'div',
                               { className: 'smx-row-title' },
                               h('span', { className: 'smx-row-name' }, row.title),
-                              row.live ? h('span', { className: 'smx-chip smx-chip-live' }, translate('当前会话')) : null,
+                              row.live ? h('span', { className: 'smx-chip smx-chip-live' }, translate('运行中')) : null,
                               row.pinned ? h('span', { className: 'smx-chip' }, translate('已置顶')) : null,
                               row.archived ? h('span', { className: 'smx-chip' }, translate('已归档')) : null,
                             ),
@@ -1685,7 +1738,9 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'smx-foot' },
-          translate('共 {n} 个对话').replace('{n}', String(rows.length)),
+          tab === 'trash'
+            ? translate('回收站共 {n} 项').replace('{n}', String(trash.length))
+            : translate('共 {n} 个对话').replace('{n}', String(rows.length)),
         ),
 
         detail
@@ -1698,6 +1753,7 @@ window.__ModuleLoader__.load({
                 load()
               },
               onToast: say,
+              onSessionChanged,
             })
           : null,
 
@@ -2062,7 +2118,12 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
           return () => style.remove()
         })
 
-        const Panel = () => h(Section, { translate })
+        const Panel = () => h(Section, {
+          translate,
+          onSessionChanged: (sessionId) => {
+            if (typeof sessionId === 'string' && sessionId.length > 0) void reloadSessionInPlace(ctx, sessionId).catch(() => {})
+          },
+        })
 
         /* Per-session context menu — the Doubao-style row menu, not just the
          * Settings panel. DSH 0.2.x ships pin / rename / fork / copy-id /
@@ -2271,6 +2332,7 @@ body.smx-inline-on [data-chat-turn][data-chat-flow-kind] {
               (props) =>
                 h(InlineBar, {
                   translate,
+                  sessionId: props.sessionId,
                   deleteMessages: async (sessionId, messages) => {
                     // Delete in place: the Host flushes the live session, rewrites
                     // its log with the same id/title, and leaves no branch behind.
