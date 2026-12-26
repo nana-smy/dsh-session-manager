@@ -545,6 +545,107 @@ test('a deletion backup cannot be restored after five minutes', async () => {
   )
 })
 
+test('renaming the session after a delete does not block undo and the new title survives', async () => {
+  const id = 'session-rename-undo-0001'
+  await writeSession({ id })
+  const removed = await manager.__test__.deleteMessages({ emit() {} }, id, [0])
+  const afterDelete = await manager.__test__.readSessionLog(id)
+  const nextSeq = afterDelete.events.length
+  await writeSession({
+    id,
+    eventList: [
+      ...afterDelete.events,
+      {
+        seq: nextSeq,
+        time: Date.now(),
+        type: 'session/title',
+        data: { title: '重命名后的标题', messageSeqs: [], source: { kind: 'user' } },
+      },
+    ],
+  })
+
+  const result = await manager.__test__.restoreMessages({ emit() {} }, id, removed.backup)
+  assert.equal(result.events, 11, 'ten restored events plus the preserved rename')
+  const restored = await manager.__test__.readSessionLog(id)
+  assert.deepEqual(restored.events.map((event) => event.seq), restored.events.map((_, index) => index))
+  assert.equal(manager.__test__.foldTurns(restored.events).size, 2)
+  const titleEvent = restored.events.findLast((event) => event.type === 'session/title')
+  assert.equal(titleEvent.data.title, '重命名后的标题')
+  const cache = JSON.parse(await fsp.readFile(
+    path.join(home, 'storages', 'session_projcache', 'sessions', `${id}.json`),
+    'utf8',
+  ))
+  assert.equal(cache.record.rows.title.val, '重命名后的标题')
+})
+
+test('a real message appended after a delete still refuses undo', async () => {
+  const id = 'session-new-message-undo-0001'
+  await writeSession({ id })
+  const removed = await manager.__test__.deleteMessages({ emit() {} }, id, [0])
+  const afterDelete = await manager.__test__.readSessionLog(id)
+  await writeSession({
+    id,
+    eventList: [
+      ...afterDelete.events,
+      {
+        seq: afterDelete.events.length,
+        time: Date.now(),
+        type: 'user/message',
+        data: { turn: 1, content: [{ type: 'text', text: '删除之后又发的新消息' }] },
+      },
+    ],
+  })
+  await assert.rejects(
+    () => manager.__test__.restoreMessages({ emit() {} }, id, removed.backup),
+    /已有新消息/,
+  )
+  assert.equal(await fsp.stat(removed.backup).then(() => true, () => false), true, 'backup kept after a refused undo')
+  const stillLive = await manager.__test__.readSessionLog(id)
+  assert.equal(stillLive.events.length, 7, 'six surviving events plus the new message')
+  assert.match(JSON.stringify(stillLive.events), /删除之后又发的新消息/)
+})
+
+test('restoring a trashed session emits the full SessionSummary the client needs', async () => {
+  const id = 'session-trash-summary-0001'
+  await writeSession({ id })
+  const removed = await manager.__test__.deleteSession({ emit() {} }, id)
+  const calls = []
+  const summary = {
+    sessionId: id,
+    updatedAt: 1765000010000,
+    agentAvailable: false,
+    formatStatus: 'current',
+    running: false,
+    blank: false,
+    cwd: CWD,
+    projections: { kind: 'cached', values: { title: '演示对话' } },
+  }
+  const emitted = []
+  const ctx = {
+    emit: (name, payload) => emitted.push([name, payload]),
+    get: (key) => (key === 'sessionController'
+      ? { listState: { summarizeCold: (input) => { calls.push(input); return summary } } }
+      : undefined),
+  }
+  await manager.__test__.restoreTrash(ctx, removed.trashId)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].header.id, id)
+  assert.equal(calls[0].formatStatus, 'current')
+  assert.equal(emitted.length, 1)
+  assert.equal(emitted[0][0], 'api-session/added')
+  assert.deepEqual(emitted[0][1], summary)
+
+  // Without the controller the event must still be a SessionSummary object,
+  // never the bare id string that rendered an unnamed row under 未分组.
+  const removedAgain = await manager.__test__.deleteSession({ emit() {} }, id)
+  const fallback = []
+  await manager.__test__.restoreTrash({ emit: (name, payload) => fallback.push([name, payload]) }, removedAgain.trashId)
+  assert.equal(fallback.length, 1)
+  assert.equal(typeof fallback[0][1], 'object')
+  assert.equal(fallback[0][1].sessionId, id)
+  assert.equal(fallback[0][1].projections.values.title, '演示对话')
+})
+
 
 test('deleting a compacted message invalidates that summary; undo restores it', async () => {
   const id = 'session-compaction-0001'
