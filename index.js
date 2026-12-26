@@ -53,7 +53,7 @@ const ROUTE_PREFIX = '/__dsh-session-manager'
 const WEB_APP_BUNDLE = '@deepseek-ai/dsh-web-app'
 
 /** Keep in sync with package.json; printed at activation so a log proves mount. */
-const VERSION = '0.1.44'
+const VERSION = '0.1.45'
 
 /** Best-effort DSH version of the host that loaded us (pnpm paths are deep). */
 function dshVersion() {
@@ -1030,13 +1030,62 @@ async function restoreTrash(ctx, trashId) {
   } catch {
     /* the workspace may be gone; keep the session available from its URL */
   }
+  let log
+  try {
+    log = await readSessionLog(meta.id)
+  } catch {
+    log = undefined
+  }
   await fsp.rm(dir, { recursive: true, force: true })
   try {
-    ctx.emit?.('api-session/added', meta.id)
+    ctx.emit?.('api-session/added', restoredSessionSummary(ctx, meta, log))
   } catch {
     /* the panel refresh covers it */
   }
   return { trashId, id: meta.id, restored: true }
+}
+
+/**
+ * Build the full SessionSummary DSH's client expects on `api-session/added`.
+ * Emitting the bare id made the client merge `summary.sessionId === undefined`,
+ * which rendered the restored session as an unnamed row under 未分组 until a
+ * full page reload refreshed the list.
+ */
+function restoredSessionSummary(ctx, meta, log) {
+  const header = log?.header
+  const title = typeof meta.title === 'string' && meta.title.trim() !== '' ? meta.title.trim() : undefined
+  try {
+    const controller = service(ctx, 'sessionController')
+    const listState = controller?.listState
+    if (header !== undefined && typeof listState?.summarizeCold === 'function') {
+      const summary = listState.summarizeCold({ header, formatStatus: 'current' })
+      if (summary !== null && typeof summary === 'object' && summary.sessionId === meta.id) {
+        const values = { ...(summary.projections?.values ?? {}) }
+        if (title !== undefined && (typeof values.title !== 'string' || values.title.trim() === '')) {
+          values.title = title
+          return { ...summary, projections: { kind: summary.projections?.kind ?? 'cached', values } }
+        }
+        return summary
+      }
+    }
+  } catch (error) {
+    warn('restore summary failed', meta.id, textOf(error))
+  }
+  const rows = meta.projection?.record?.rows ?? {}
+  const promptTime = Number.isSafeInteger(rows.sessionListMetadata?.val?.lastPromptAt)
+    ? rows.sessionListMetadata.val.lastPromptAt
+    : 0
+  const createdAt = Number.isSafeInteger(meta.createdAt) ? meta.createdAt : 0
+  return {
+    sessionId: meta.id,
+    updatedAt: Math.max(createdAt, promptTime),
+    agentAvailable: false,
+    formatStatus: 'current',
+    running: false,
+    blank: false,
+    ...(typeof meta.cwd === 'string' && meta.cwd.length > 0 ? { cwd: meta.cwd } : {}),
+    projections: { kind: 'cached', values: { title: title ?? meta.id } },
+  }
 }
 
 async function purgeTrash(trashId) {
@@ -1359,7 +1408,7 @@ async function deleteMessagesLocked(ctx, sessionId, selected, selectedParts) {
   if (targets.length === 0 && parts.length === 0) throw new Error('没有选中可删除的消息')
   if (targets.length >= turns.size && parts.length === 0) throw new Error('至少保留一轮对话；要清空请直接删除整个会话')
   for (const part of parts) {
-    if (!turns.has(part.turn)) throw new Error(`没有第 ${part.turn + 1} 轮对话`)
+    if (!turns.has(part.turn)) throw new Error(`没有第 ${part.turn} 轮对话`)
   }
 
   // Do NOT detach the live session here. The web client keeps an RPC handle
@@ -1774,12 +1823,21 @@ async function restoreMessagesLocked(ctx, sessionId, backup) {
   if (!target) throw new Error('找不到会话日志，无法恢复')
   const targetCompressed = target.endsWith('.zstd')
   const undoMetaPath = `${file}.undo.json`
+  let preservedTitleEvent
   try {
     const meta = JSON.parse(await fsp.readFile(undoMetaPath, 'utf8'))
-    const currentText = decodeLogBuffer(await fsp.readFile(target), targetCompressed)
-    const currentCount = currentText.split('\n').filter((line) => line.trim().length > 0).length - 1
-    if (Number.isSafeInteger(meta?.postSeq) && currentCount > meta.postSeq) {
-      throw new Error('删除后已有新消息，撤销会使这些消息丢失，已拒绝撤销')
+    if (Number.isSafeInteger(meta?.postSeq) && live.events.length > meta.postSeq) {
+      // A rename appends a `session/title` event without adding any message.
+      // Treating every post-delete event as "new message" refused a valid undo,
+      // and overwriting the log would drop that rename unless we carry it over.
+      const extra = live.events.slice(meta.postSeq)
+      const unexpected = extra.find((event) => event?.type !== 'session/title' && event?.type !== 'session/end-seed')
+      if (unexpected !== undefined) {
+        throw new Error('删除后已有新消息，撤销会使这些消息丢失，已拒绝撤销')
+      }
+      preservedTitleEvent = [...extra]
+        .reverse()
+        .find((event) => event?.type === 'session/title' && typeof event?.data?.title === 'string' && event.data.title.trim() !== '')
     }
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error
@@ -1789,18 +1847,27 @@ async function restoreMessagesLocked(ctx, sessionId, backup) {
   const backupLines = backupText.split('\n').filter((line) => line.trim().length > 0)
   JSON.parse(backupLines[0])
   const backupEvents = backupLines.slice(1).map((line) => JSON.parse(line))
+  const restoreEvents = preservedTitleEvent === undefined
+    ? backupEvents
+    : [
+        ...backupEvents,
+        {
+          ...preservedTitleEvent,
+          seq: backupEvents.reduce((max, event) => Math.max(max, Number.isSafeInteger(event?.seq) ? event.seq : -1), -1) + 1,
+        },
+      ]
 
-  // Rebuild over the backup events so the file and the live Session agree on
+  // Rebuild over the restored events so the file and the live Session agree on
   // the appended end-seed marker; otherwise the next send starts one seq ahead.
   // Seeded (forked) sessions also require the inherited marker index.
-  const rebuiltCut = inheritedCut(backupEvents, liveSession?.inheritedEventCount, live.header?.isSeeded)
+  const rebuiltCut = inheritedCut(restoreEvents, liveSession?.inheritedEventCount, live.header?.isSeeded)
   let rebuiltLive = null
   if (liveSession !== undefined && liveAgent !== undefined && typeof liveSession.constructor?.create === 'function') {
     try {
-      rebuiltLive = liveSession.constructor.create(sessionId, backupEvents.map((event) => ({ ...event })), liveSession.header, rebuiltCut, liveSession.surfaceManager?.projections ?? [])
+      rebuiltLive = liveSession.constructor.create(sessionId, restoreEvents.map((event) => ({ ...event })), liveSession.header, rebuiltCut, liveSession.surfaceManager?.projections ?? [])
     } catch { rebuiltLive = null }
   }
-  const finalEvents = rebuiltLive === null ? backupEvents : rebuiltLive.log
+  const finalEvents = rebuiltLive === null ? restoreEvents : rebuiltLive.log
   const plaintext = [live.headerLine, ...finalEvents.map((event) => JSON.stringify(event))].join('\n') + '\n'
   // A zstd session log is one frame containing exactly the header line, then
   // event frames. Compressing the whole plaintext into one frame makes the
@@ -1832,11 +1899,11 @@ async function restoreMessagesLocked(ctx, sessionId, backup) {
   await removeProjection(sessionId)
   await writeTitleProjection(
     sessionId,
-    [...backupEvents].reverse().find((event) => event?.type === 'session/title' && typeof event?.data?.title === 'string' && event.data.title.trim() !== '')?.data?.title,
+    [...restoreEvents].reverse().find((event) => event?.type === 'session/title' && typeof event?.data?.title === 'string' && event.data.title.trim() !== '')?.data?.title,
     Math.max(0, finalEvents.length - 1),
     live.header,
     inheritedCut(finalEvents, liveSession?.inheritedEventCount, live.header?.isSeeded),
-    [...backupEvents].reverse().find(isHumanUserEvent)?.time,
+    [...restoreEvents].reverse().find(isHumanUserEvent)?.time,
   )
   if (rebuiltLive !== null && liveSession !== undefined) {
     liveSession.log = rebuiltLive.log
